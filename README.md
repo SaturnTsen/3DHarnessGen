@@ -72,9 +72,21 @@ pixi run validate-trajectory path/to/trajectory.jsonl
 pixi run torchrun --standalone --nnodes=1 --nproc-per-node=2 -m harness_training.cli.training train --config configs/exp/3DHarnessBench/sft-view_mix-r1-27b.yaml
 ```
 
-当前每次启动新训练，不支持断点恢复。已有训练结果的输出目录会被拒绝，需指定新的 `experiment.output_dir`。`model.init_from` 可以使用旧适配器初始化新训练，优化器和训练步数从头开始。
+训练命令支持自动续训。首次运行时，项目会在输出目录保存分层配置哈希；训练中断以后，用户重复执行同一条命令，项目会恢复最近保存完整的 checkpoint，包括模型权重、优化器、学习率调度器和训练进度。项目会跳过尚未保存完整的 checkpoint。训练已经完成时，重复运行会直接返回已有指标。
 
-训练仍保存 checkpoint、最终模型、配置快照、数据报告和来源清单。训练前的编码检查会记录被拒绝的样本，来源清单会记录本次输入的摘要。移除的恢复文件和函数见 [断点恢复清理清单](docs/resume-removal.md)。
+项目会逐层比较实验、数据、模板、模型、训练方法、分布式策略和追踪配置。训练方法的哈希使用 `device_num * batch_size * gradient_accumulation_steps` 表示每次参数更新处理的总样本数，device_num 是数据并行训练进程数。因此，只要这个乘积相同，用户就可以调整设备数、每设备批量与梯度累积的组合；其余配置和分布式策略仍须相同。改变批次拆分或设备数不保证浮点计算及随机数序列逐位一致。配置不匹配时，项目会在加载权重前指出变化的配置层。
+
+`model.init_from` 提供另一个独立功能：用户可以选择旧 checkpoint 或最终模型作为新训练的初始权重。用户需要指定新的输出目录；新训练会创建新的优化器，并从第零步开始。LoRA 模式接受适配器权重，完整微调模式接受完整模型权重，两种模式都可以读取本项目的 FSDP 分片。源运行的训练参数和进度不会被继承。
+
+```bash
+pixi run training train --config configs/exp/3DHarnessBench/sft-view_mix-r1-27b.yaml \
+  model.init_from=/absolute/path/to/previous/checkpoints/checkpoint-40 \
+  experiment.output_dir=../outputs/post_training/new_experiment
+```
+
+如果这次新训练中断，用户仍然运行上面同一条命令。项目会恢复 `new_experiment` 自己的 checkpoint，而不会重新从 `checkpoint-40` 开始。没有配置哈希的历史输出目录不会被自动接管；用户可以通过 `model.init_from` 读取其中的权重，并指定新的输出目录。续训按配置判断兼容性，不额外校验原数据文件或项目代码是否发生变化。
+
+训练会保存 checkpoint、最终模型、配置快照、数据报告和来源清单。训练前的编码检查会记录被拒绝的样本，来源清单会记录本次输入的摘要。`run_state.json` 保存配置哈希与完成状态，checkpoint 中的 `checkpoint_complete.json` 标记完整保存。旧恢复实现的删除记录见 [断点恢复清理清单](docs/resume-removal.md)；当前功能直接复用训练后端的恢复能力。
 
 ## checkpoint 服务
 
@@ -112,6 +124,7 @@ harness_training/
       qwen_long_context.py 自定义长上下文模型结构
   trainers/
     base.py              BaseTrainer 公共流程
+    checkpoint.py        配置哈希检查、恢复点选择及完成状态
     sft_trainer.py       SFTTrainer、参数转换及加载器接入
     long_context_sft_trainer.py 分块损失与长上下文训练指标
     tracking.py          实验追踪会话

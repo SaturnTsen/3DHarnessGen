@@ -31,11 +31,15 @@ def model_sources(config: TrainingConfig) -> list[Path]:
     paths = sorted(config.model.path.glob("*.json")) + sorted(config.model.path.glob("*.jinja"))
     initialization = config.model.init_from
     if initialization is not None:
-        paths += [initialization / name for name in (
-            "adapter_config.json", "adapter_model.safetensors", "adapter_model.bin", "pytorch_model_fsdp_0/.metadata",
-        ) if (initialization / name).is_file()]
+        paths += sorted(initialization.glob("*.json")) + sorted(initialization.glob("*.jinja"))
+        adapter = initialization if (initialization / "adapter_config.json").is_file() else (
+            initialization / config.model.adapter.adapter_name)
+        paths += [adapter / name for name in (
+            "adapter_config.json", "adapter_model.safetensors", "adapter_model.bin",
+        ) if (adapter / name).is_file()]
         shards = initialization / "pytorch_model_fsdp_0"
         if (shards / ".metadata").is_file():
+            paths.append(shards / ".metadata")
             run_dir = initialization.parent.parent if initialization.parent.name == "checkpoints" else initialization.parent
             paths.append(run_dir / "resolved_config.yaml")
             paths += sorted(shards.glob("*.distcp"))

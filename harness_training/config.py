@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import fields
+import hashlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Generic, Literal, TypeVar
 
@@ -18,6 +20,19 @@ Scene = Literal["Single-view", "Multi-view", "ActiveVisual", "Full3DInteraction"
 
 class StrictConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    def hash_payload(self, *, device_num: int) -> dict:
+        return self.model_dump(mode="json")
+
+    def config_hash(self, *, device_num: int) -> str:
+        if device_num < 1:
+            raise ValueError("device_num must be positive")
+        return hash_config(self.hash_payload(device_num=device_num))
+
+
+def hash_config(value: object) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class ExperimentConfig(StrictConfig):
@@ -410,6 +425,11 @@ class SFTMethodConfig(MethodConfig):
     save_total_limit: int = Field(gt=0)
     dataloader_workers: int = Field(ge=0)
 
+    def hash_payload(self, *, device_num: int) -> dict:
+        payload = self.model_dump(mode="json", exclude={"batch_size", "gradient_accumulation_steps"})
+        payload["global_batch_size"] = device_num * self.batch_size * self.gradient_accumulation_steps
+        return payload
+
     @field_validator("name")
     @classmethod
     def sft_name(cls, value: str) -> str:
@@ -425,9 +445,11 @@ class SFTMethodConfig(MethodConfig):
 
     def validate_training(self, model: ModelConfig, distributed: DistributedConfig,
                           tracking: TrackingConfig) -> None:
-        if model.init_from is not None and model.tuning != "lora":
-            raise ValueError("model.init_from currently requires tuning: lora")
         backend = self.backend
+        if backend.save_only_model or backend.ignore_data_skip or backend.auto_find_batch_size:
+            raise ValueError("Automatic resume requires full checkpoints, data skipping and fixed batch sizes")
+        if backend.save_strategy == "no" or backend.save_on_each_node:
+            raise ValueError("Automatic resume requires checkpoint saving by the main process")
         long_context = self.long_context
         if long_context is not None:
             if long_context.activation_dtype != model.dtype:
@@ -496,6 +518,16 @@ class TrainingConfig(StrictConfig, Generic[MethodT]):
     method: SerializeAsAny[MethodT]
     distributed: DistributedConfig
     tracking: TrackingConfig
+
+    def hash_payload(self, *, device_num: int) -> dict:
+        payload = self.model_dump(mode="json")
+        payload["method"] = self.method.hash_payload(device_num=device_num)
+        return payload
+
+    def config_hashes(self, *, device_num: int) -> dict[str, str]:
+        payload = self.hash_payload(device_num=device_num)
+        return {**{name: hash_config(value) for name, value in payload.items()},
+                "config": self.config_hash(device_num=device_num)}
 
     @field_validator("method", mode="before")
     @classmethod

@@ -123,3 +123,18 @@ def test_tracking_rejects_existing_run_metadata(config):
     with pytest.raises(ValueError, match='choose another output_dir'):
         with tracking_session(config, is_main_process=True):
             pytest.fail('Should not reuse an existing training run')
+
+
+def test_offline_tracking_continues_the_same_run_id(config):
+    import wandb
+
+    enable_tracking(config)
+    with pytest.raises(RuntimeError, match="interruption"):
+        with tracking_session(config, is_main_process=True):
+            prior_id = wandb.run.id
+            wandb.log({"train/global_step": 1, "train/loss": 1.5})
+            raise RuntimeError("interruption")
+    with tracking_session(config, is_main_process=True, resume=True):
+        assert wandb.run.id == prior_id
+        wandb.log({"train/global_step": 2, "train/loss": 1.0})
+    assert json.loads((config.experiment.output_dir / "wandb_run.json").read_text())["id"] == prior_id

@@ -19,7 +19,7 @@ class WandbRunState(StrictConfig):
 
 
 @contextmanager
-def tracking_session(config: TrainingConfig, *, is_main_process: bool) -> Iterator[None]:
+def tracking_session(config: TrainingConfig, *, is_main_process: bool, resume: bool = False) -> Iterator[None]:
     tracking = config.tracking
     if tracking.mode == "disabled" or not is_main_process:
         yield
@@ -32,9 +32,12 @@ def tracking_session(config: TrainingConfig, *, is_main_process: bool) -> Iterat
         raise ValueError("Another W&B run is active; finish it before starting this training run")
     output = config.experiment.output_dir
     state_path = output / "wandb_run.json"
-    if state_path.exists():
+    if state_path.exists() and not resume:
         raise ValueError("W&B run state already exists; choose another output_dir")
-    run_id = tracking.run_id if tracking.run_id is not None else generate_id()
+    previous_run = (WandbRunState.model_validate_json(state_path.read_text())
+                    if resume and state_path.is_file() else None)
+    run_id = previous_run.id if previous_run is not None else (
+        tracking.run_id if tracking.run_id is not None else generate_id())
     output.mkdir(parents=True, exist_ok=True)
     environment = {"WANDB_LOG_MODEL": tracking.log_model, "WANDB_WATCH": tracking.watch}
     previous = {key: os.environ.get(key) for key in environment}
@@ -43,7 +46,8 @@ def tracking_session(config: TrainingConfig, *, is_main_process: bool) -> Iterat
         with wandb.init(
             project=tracking.project, entity=tracking.entity, name=tracking.name,
             group=tracking.group, tags=tracking.tags, job_type=tracking.job_type,
-            id=run_id, resume="never" if tracking.mode == "online" else None,
+            id=run_id, resume=("must" if previous_run is not None else "never")
+            if tracking.mode == "online" else None,
             mode=tracking.mode, dir=str(output),
             settings=wandb.Settings(**tracking.settings.model_dump()),
             config={"post_training": config.model_dump(

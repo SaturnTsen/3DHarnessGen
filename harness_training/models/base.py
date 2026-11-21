@@ -15,7 +15,7 @@ class BaseModel(ABC):
     long_context: LongContextConfig | None
 
     @abstractmethod
-    def validate_runtime(self) -> None:
+    def validate_runtime(self, *, initialize: bool = True) -> None:
         """Check training-only requirements without allocating model weights."""
 
     @property
@@ -24,5 +24,5 @@ class BaseModel(ABC):
         """The processor owned by this model implementation."""
 
     @abstractmethod
-    def load(self) -> PreTrainedModel | PeftModel:
+    def load(self, *, initialize: bool = True) -> PreTrainedModel | PeftModel:
         """Load model weights and apply trainable-parameter settings."""

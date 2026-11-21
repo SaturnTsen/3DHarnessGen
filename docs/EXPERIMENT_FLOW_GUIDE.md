@@ -1,61 +1,101 @@
 # 实验主流程阅读顺序
 
-配置整理与训练主流程的连接点是完整的 `TrainingConfig`；配置来源和参数的具体值以实际组合结果为准。配置组职责和当前命令见项目 README。
+本文介绍用户启动实验以后，项目怎样读取配置、准备数据、加载模型、执行训练和保存结果。本文也说明各个模块承担的职责，方便开发者按照实际调用顺序阅读代码。
 
-## 入口
+当前项目实现的训练方法是监督微调，代码中使用 SFT 表示这种方法。监督微调使用已有轨迹中的目标回复作为训练答案，让模型学习根据图片和历史对话生成回复。其他训练方法尚未实现。
 
-各动作由 Pixi 直接启动对应脚本，例如 `pixi run training train`、`pixi run training audit` 和 `pixi run serve`。
-多进程训练由 torchrun 启动 `harness_training.cli.training`；Hydra 只负责配置组合。
+## 用户如何启动项目
 
-```text
-pixi run training train
-  └─ harness_training/cli/training.py:main()
-      ├─ 解析 --config 和 Hydra 覆盖项
-      ├─ load_config()：组合 → 校验 → 路径解析
-      └─ SFTTrainer(config).run()
-```
+用户通过 Pixi 启动项目提供的命令。`pixi run training train` 用于训练，`pixi run training audit` 用于检查数据，`pixi run serve` 用于启动训练产物的模型服务。每条命令的完整参数和实验配置示例都可以在项目 README 中找到。
 
-数据检查、准备、预览与训练都在 `harness_training/cli/training.py`；服务、轨迹校验分别由各自脚本调用包内实现。评估由外部 benchmark 工程自行运行。
+`harness_training/cli/training.py` 提供数据检查、数据准备、样本预览、正式训练和运行环境检查五种动作。用户通过 `--config` 指定实验配置文件，也可以在命令后面提供配置覆盖项，修改本次运行的参数。命令入口负责解析用户输入、加载配置和选择训练器，具体的数据处理与训练工作由训练器及相关模块完成。
 
-## 训练主流程
+用户启动多个训练进程时，需要使用 PyTorch 提供的 torchrun。torchrun 会按照用户指定的进程数启动 `harness_training.cli.training`。Hydra 负责组合配置，不负责启动这些训练进程。
 
-```text
-SFTTrainer(config)
-  ├─ BaseTrainer 构造数据读取器和模型对象，不加载 Processor 或权重
-  └─ SFTTrainer.run()
-      ├─ _prepare_run()：检查启动条件、输出目录、图片和目标编码
-      ├─ manifest.build_manifest()：记录配置、输入来源、版本和代码摘要
-      ├─ 保存配置与数据报告
-      ├─ 检查验证样本、转换 SFTConfig 参数
-      └─ 开启 tracking_session()，初始化并持有 backend
-          ├─ 加载模型，使用 SFTDataLoader 接入 TRL
-          ├─ backend.train()，按配置验证
-          └─ 保存训练状态、最终模型、Processor 和指标
-```
+模型服务和轨迹文件校验使用各自的命令入口。`harness_training/cli/serve.py` 负责解析服务参数并启动服务进程，`harness_training/cli/validate.py` 负责校验轨迹文件。外部 benchmark 工程负责执行评估任务，并连接本项目启动的模型服务；本项目不负责启动这些工程的评估流程。
 
-优先阅读：
+## 配置怎样进入训练器
 
-1. `harness_training/cli/training.py`：按 `method.name` 显式选择具体训练器。
-2. `harness_training/trainers/base.py`：公共数据流程、训练前检查和内部报告保存。
-3. `harness_training/trainers/sft_trainer.py`：SFT 参数转换、训练主流程与加载器接入。
-4. `harness_training/trainers/long_context_sft_trainer.py`：长上下文后端的计算接口扩展、分块损失与指标。
-5. `harness_training/utils/manifest.py` 与 `harness_training/trainers/tracking.py`：来源记录和实验追踪会话。
+`harness_training/config.py` 中的 `load_config()` 读取用户指定的实验配置。Hydra 和 OmegaConf 会先组合公共配置组与实验配置，再应用用户提供的覆盖项并解析配置中的引用。Pydantic 会检查组合后的字段是否完整、字段值是否合法，以及不同配置之间是否兼容。配置加载函数还会解析数据目录、模型目录和输出目录等路径。
 
-`SFTDataLoader` 管理样本索引、模板编码、补齐和图片合并。`trainers/sft_trainer.py` 中的 `DataLoaderSFTTrainer` 只将项目加载器接入 TRL，采样器及多进程加载由后端和 Accelerate 管理。
+配置加载完成以后，命令入口会得到一个完整的 `TrainingConfig` 对象。训练器使用这个对象中的实际值执行实验，因此，实验行为应以配置组合后的结果为准。开发者可以在项目 README 中查看各个配置组负责哪些设置。
 
-当前每次启动新训练，不支持断点恢复。真正的前向、反向传播和参数更新由训练后端执行，checkpoint 和最终模型仍正常保存。
+命令入口根据 `method.name` 选择具体训练器。目前，`method.name` 为 `sft` 时，命令入口会构造 `SFTTrainer(config)`。如果用户提供了不支持的训练方法名称，配置检查或命令入口会明确报错。
 
-## 新训练方法
+`SFTTrainer` 的父类 `BaseTrainer` 提供数据检查、数据准备、样本预览和报告保存等公共能力。`BaseTrainer` 在构造时创建数据读取器，并根据 `model.name` 创建模型对象。构造这些对象时，项目不会加载模型权重，也不会立即加载 Processor。Processor 是模型配套的输入处理器，负责把文本和图片转换成模型需要的数值输入。
 
-`MethodConfig` 定义共用设置，`SFTMethodConfig` 定义 SFT 后端参数和兼容性校验。当前只实现 SFT。
-新增方法时，应明确其配置类型和数据输入，并在配置解析和 CLI 的构造分支显式接入。无需工厂、注册机制或提前增加空实现。
+## 训练器怎样执行一次训练
 
-GRPO 的下一步仍是确定生成单位和奖励：完整脚本还是多轮工具交互，以及怎样评价候选。当前带目标回复的 SFT 编码不能直接作为在线生成提示。
+用户执行训练动作以后，命令入口会调用 `SFTTrainer.run()`。这个方法按照下面的顺序组织训练。
 
-checkpoint 不另设公共类型或模块。模型初始化、服务与来源记录在各自使用处读取标准适配器、`pytorch_model_fsdp_0` 分片和训练快照。FSDP 最终模型保存由所有进程参与，普通报告和指标由主进程写入。来源记录字段及指纹算法保持不变，长上下文模型只提供隐状态和输出层，训练侧负责分块损失与指标。
+1. 训练器首先重新检查完整配置，然后调用 `TrainingRun.inspect()` 检查当前输出目录。`TrainingRun.inspect()` 位于 `harness_training/trainers/checkpoint_helper.py`，负责比较配置哈希、判断本次运行是否已经完成，以及寻找可以恢复的 checkpoint。checkpoint 是训练过程中保存的检查点，其中可以包含模型权重、优化器状态、学习率调度器状态和训练进度。如果当前运行已经完成，训练器会直接读取已有指标并返回结果，不再准备数据或加载模型权重。
 
-## 长上下文计算职责
+2. 对于尚未完成的运行，训练器会调用 `BaseTrainer._prepare_run()`。这个方法检查训练进程数是否符合分布式配置，并检查模型所需的运行条件。如果本次运行需要从指定权重开始新训练，模型模块还会检查初始权重的来源。训练器随后调用数据模块读取轨迹、划分数据集合和选择训练目标，并使用模板编码样本，检查图片和输入长度。项目会记录无法使用的样本及其原因；如果训练集没有任何可用样本，训练器会保存检查报告并报错。
 
-`models/qwen/qwen_long_context.py` 保留自定义模型结构、分组激活重计算和图片微批处理。训练器通过正常前向调用请求最后一层隐状态，通过 `get_output_embeddings()` 读取输出层；默认前向仍沿用 Transformers 的标准输出。
+3. 数据准备完成以后，训练器会调用 `build_manifest()` 生成本次输入的来源记录。主进程会保存数据检查报告、对象划分和被拒绝的样本列表。对于首次启动的运行，主进程还会保存组合后的完整配置和来源清单。自动续训会保留该运行首次保存的配置快照与来源清单。
 
-`trainers/long_context_sft_trainer.py` 的 `compute_loss()` 负责调用同一文件中的 `chunked_cross_entropy()`，汇总准确率和熵，并处理梯度累积与分布式目标数归一化。分块损失在标签移位后仅选取有效目标位置，按 `loss_chunk_size` 投影和重计算损失，不生成完整轨迹的词表分数。模型不再包含项目自定义的损失或指标输出类型。
+4. 训练器会检查验证设置。如果配置启用了验证，但准备后的验证集为空，训练器会在加载模型权重前报错。训练器随后调用 `build_arguments()`，把项目中的训练配置转换成 TRL 使用的 `SFTConfig`。TRL 是提供训练器实现的第三方库，项目通过这个库执行监督微调。参数转换函数会检查项目提供的字段是否覆盖当前版本 `SFTConfig` 的全部构造字段，避免遗漏参数后使用后端默认值。
+
+5. 主进程会把本次运行标记为尚未完成，训练器随后进入 `tracking_session()`。如果配置启用了 W&B，追踪模块会创建实验记录，或者在自动续训时继续使用已有记录的身份。训练器会加载模型，并构造本次运行使用的训练后端。这里的训练后端是实际执行训练计算的对象，当前由项目的 `DataLoaderSFTTrainer` 或 `LongContextSFTTrainer` 承担。`SFTTrainer` 会把这个对象保存在自己的 `backend` 属性中。
+
+6. 训练器会调用 `backend.train()`。如果本次运行需要恢复，训练器会把选中的 checkpoint 路径传给 `resume_from_checkpoint` 参数，由训练后端恢复权重、优化器、调度器和训练进度。如果本次运行是新训练，项目会按照 `model.init_from` 的设置决定初始权重，并创建新的训练状态。训练后端负责执行前向计算、反向传播和参数更新，并按照配置在训练过程中进行验证和保存 checkpoint。如果 `method.backend.do_eval` 为真，项目还会在训练结束后调用后端的验证方法。
+
+7. 训练结束以后，训练器会保存训练状态、最终模型或适配器，以及模型配套的 Processor。主进程会保存训练指标，并在最终模型保存完成后把本次运行标记为已完成。训练器退出 `tracking_session()` 时，追踪模块会结束本次 W&B 会话，并恢复追踪过程中设置的环境变量。
+
+## 数据加载器和训练后端怎样配合
+
+`harness_training/dataloader/sft_dataloader.py` 中的 `SFTDataLoader` 继承 PyTorch 的数据加载器。这个加载器使用样本索引找到已经选出的训练样本，调用模板完成编码，再把多个样本组装成一个批次。组装批次时，加载器会补齐不同长度的文本输入，并按样本顺序收集图片数据。加载器也会保留图片的重复位置，以及模板已经设置好的训练标签。
+
+`harness_training/trainers/sft_trainer.py` 中的 `DataLoaderSFTTrainer` 把项目的数据加载器接入 TRL 的训练流程。训练后端负责选择采样器，Accelerate 负责准备数据加载器并处理训练进程之间的数据分配。Accelerate 是协助训练器管理设备和分布式执行的第三方库。
+
+## 自动续训和初始权重分别怎样工作
+
+自动续训针对当前输出目录中的同一次训练。首次运行时，项目会在 `run_state.json` 中保存配置哈希与完成状态。训练后端保存 checkpoint 后，项目会在所有训练进程完成保存以后写入 `checkpoint_complete.json`，标记这个 checkpoint 已经保存完整。
+
+训练中断以后，用户可以重新执行同一条训练命令。`TrainingRun.inspect()` 会先比较当前配置和输出目录中记录的配置哈希，再检查 checkpoint 的完成标记与所需文件。恢复点必须包含模型权重、优化器、调度器、随机数状态和训练器状态；使用半精度梯度缩放时，恢复点还必须包含对应的缩放状态。项目会从符合要求的 checkpoint 中选择训练步数最大的一个，并跳过没有保存完整的 checkpoint。如果该运行尚未留下完整的 checkpoint，项目会重新从该运行的初始权重开始训练。
+
+配置哈希按照配置层分别计算。项目会比较配置版本、实验设置、数据设置、模板设置、模型设置、训练方法设置、分布式设置和实验追踪设置。如果配置不匹配，项目会在加载模型权重前指出发生变化的配置层。配置哈希用于判断配置是否相容，不额外检查原始数据文件或项目代码的内容是否发生变化。
+
+`SFTMethodConfig` 使用 `device_num * batch_size * gradient_accumulation_steps` 表示一次参数更新处理的总样本数。`device_num` 表示数据并行训练进程数，`batch_size` 表示每个进程一次处理的样本数，`gradient_accumulation_steps` 表示一次参数更新之前累积多少个批次的梯度。训练方法的哈希使用这个乘积，不分别使用这三个值。因此，只要乘积相同，用户就可以调整这三个因素的组合；其余配置仍然需要匹配，分布式策略也必须保持一致。改变设备数或批次拆分方式不保证浮点计算结果和随机数序列逐位相同。
+
+`model.init_from` 针对使用旧权重开启的新训练。用户需要在配置中指定初始 checkpoint 或最终模型的路径，并为新实验指定新的输出目录。LoRA 模式读取适配器权重，完整微调模式读取完整模型权重，模型模块也能够读取本项目保存的 FSDP 分片。适配器是在基础模型之外训练并保存的一组附加参数，源权重的类型需要与 `model.tuning` 的设置一致。
+
+新训练只继承用户选定的权重，不继承源运行的优化器、调度器或训练步数。如果新训练随后中断，用户仍然执行新实验原来的命令。项目会恢复新实验自己的 checkpoint，而不会重新从 `model.init_from` 指定的源 checkpoint 开始。对于没有配置哈希的历史输出目录，项目不会自动接管已有训练；用户可以通过 `model.init_from` 使用历史权重，并指定新的输出目录。
+
+## 项目怎样记录来源、追踪实验和保存分布式结果
+
+`harness_training/utils/manifest.py` 负责记录训练来源。来源清单沿用既有字段和指纹计算方式，记录配置、输入来源、依赖版本、代码摘要、各个数据集合的训练目标和总指纹。文件摘要和总指纹用于记录本次运行使用的材料；自动续训使用的配置哈希则专门用于比较配置。开发者需要区分这两种用途。
+
+`harness_training/trainers/tracking.py` 中的 `tracking_session()` 负责管理 W&B 实验记录的创建、续接和结束。训练指标的常规上报由 Transformers 提供的回调完成。追踪配置关闭时，项目不会启动 W&B；使用多个训练进程时，项目只让主进程管理这次实验的 W&B 会话。
+
+FSDP 是一种把模型参数和训练状态分散到多个训练进程上的分布式训练方式。保存 FSDP 最终模型时，所有训练进程都需要参与权重收集和保存流程。数据报告、配置快照、来源清单和最终指标则由主进程写入，避免多个进程重复写入同一份文件。
+
+自动续训的状态检查由 `trainers/checkpoint_helper.py` 负责。模型初始化、模型服务和来源记录仍然在各自的使用位置读取所需的适配器文件、`pytorch_model_fsdp_0` 分片或训练配置快照。项目没有把这些用途统一成一个覆盖所有 checkpoint 操作的公共类型或公共模块。
+
+## 开发者应当按照什么顺序阅读代码
+
+1. 开发者可以先阅读 `harness_training/cli/training.py`，了解用户的命令怎样加载配置，以及命令入口怎样根据 `method.name` 选择具体训练器。
+2. 开发者可以接着阅读 `harness_training/config.py`，了解完整配置如何组合、校验和计算哈希，以及项目如何把公共配置与具体训练方法的配置区分开。
+3. 开发者可以阅读 `harness_training/trainers/base.py`，了解训练器共用的数据准备、样本预览、训练前检查和报告保存流程。
+4. 开发者可以阅读 `harness_training/trainers/sft_trainer.py`，了解 SFT 参数如何转换、一次训练怎样执行，以及项目的数据加载器怎样接入训练后端。
+5. 开发者可以阅读 `harness_training/trainers/checkpoint_helper.py`，了解项目如何比较配置、选择恢复点，以及记录训练是否完成。
+6. 开发者可以阅读 `harness_training/trainers/long_context_sft_trainer.py`，了解长上下文训练器如何调用模型、计算分块损失和汇总指标。
+7. 开发者可以阅读 `harness_training/utils/manifest.py` 和 `harness_training/trainers/tracking.py`，分别了解训练来源记录和实验追踪会话的实现。
+
+## 开发者怎样增加新的训练方法
+
+`MethodConfig` 定义不同训练方法共用的配置接口，`SFTMethodConfig` 定义监督微调需要的训练后端参数和兼容性检查。当前项目只实现 SFT，因此代码没有提前增加其他训练方法的空实现。
+
+增加新的训练方法时，开发者需要先明确该方法接收什么数据，以及该方法需要哪些配置。开发者随后需要实现相应的具体训练器，并在配置解析和命令入口的构造分支中明确接入。项目使用具体类直接组合这些组件，不需要为新增方法先建立模型工厂或注册机制。
+
+如果项目后续实现 GRPO，开发者需要先确定模型一次生成什么内容，以及系统如何评价生成结果。GRPO 是一种利用模型生成的候选结果及其奖励信号来更新参数的训练方法。对于本项目，候选结果可以是一份完整脚本，也可以是包含多步工具交互的过程；开发者需要根据实际任务确定生成范围和奖励规则。当前 SFT 编码已经包含需要学习的目标回复，因此，开发者不能直接把这份完整编码当作在线生成时的输入提示。
+
+## 模型和训练器怎样分担长上下文计算
+
+`harness_training/models/qwen/qwen_long_context.py` 负责长上下文训练使用的自定义模型结构。模型实现会按照配置对若干层的中间结果进行分组重计算，在反向传播时重新执行部分前向计算，以减少需要长期保留的中间结果。模型也会把图片分组送入视觉模块，并按照原有顺序收集图片特征，避免一次处理所有图片造成过高的显存占用。
+
+长上下文训练器通过正常的模型前向调用，请求模型返回最后一层的隐状态。隐状态是模型在各个输入位置形成的向量表示。训练器再通过 `get_output_embeddings()` 取得输出层，把需要监督的位置上的向量转换成词表中各个词元的分数。词元是模型处理文本时使用的基本单元。模型进行普通前向调用时，仍然沿用 Transformers 的标准输出格式。
+
+`harness_training/trainers/long_context_sft_trainer.py` 中的 `compute_loss()` 负责调用同一文件中的 `chunked_cross_entropy()` 计算损失。分块损失函数会先把模型输出的位置与下一个词元的目标标签对应起来，再选择具有有效训练标签的位置。分块损失函数按照 `loss_chunk_size` 指定的大小，分批计算这些位置的词表分数与损失，并在需要反向传播时重计算相关结果。训练器因此不需要一次生成完整轨迹中所有位置的词表分数。
+
+长上下文训练器还负责汇总词元预测准确率和熵。熵反映模型预测词元时的不确定程度。训练器会根据梯度累积和分布式训练的设置处理有效目标数量，使损失的归一化与相应的训练批次一致。模型模块只提供训练器需要的隐状态和输出层，不另外返回项目自定义的损失对象或指标对象。

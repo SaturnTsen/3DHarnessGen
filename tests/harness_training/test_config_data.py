@@ -105,15 +105,16 @@ def test_initialization_path_resolves_from_yaml(config, tmp_path):
     assert load_config(path).model.init_from == tmp_path / "previous/checkpoints/checkpoint-40"
 
 
-def test_initialization_requires_lora(config):
+def test_full_initialization_is_accepted_by_config(config):
     config.model.init_from = Path("checkpoint")
     config.model.tuning = "full"
-    with pytest.raises(ValidationError, match="requires tuning: lora"):
-        TrainingConfig.model_validate(config.model_dump())
+    assert TrainingConfig.model_validate(config.model_dump()).model.init_from == Path("checkpoint")
 
 
-def test_initialization_rejects_missing_source_before_processor(config, tmp_path):
+@pytest.mark.parametrize("tuning", ["lora", "full"])
+def test_initialization_rejects_missing_source_before_processor(config, tmp_path, tuning):
     config.model.init_from = tmp_path / "missing"
+    config.model.tuning = tuning
     config.method.use_cpu = True
     trainer = SFTTrainer(config)
     with pytest.raises(ValueError, match="existing checkpoint"):

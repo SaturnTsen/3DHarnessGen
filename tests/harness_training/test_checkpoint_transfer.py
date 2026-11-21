@@ -90,6 +90,87 @@ def test_adapter_transfer_starts_fresh_training(config, tiny_qwen_path, tmp_path
     assert json.loads((output / "wandb_run.json").read_text())["id"]
 
 
+def test_full_checkpoint_initializes_new_training(config, tiny_qwen_path, tmp_path):
+    import torch
+    from safetensors.torch import load_file
+
+    threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    try:
+        config.model.path = tiny_qwen_path
+        config.model.tuning = "full"
+        config.method.use_cpu = True
+        config.method.gradient_checkpointing = False
+        config.method.max_steps = 2
+        config.method.gradient_accumulation_steps = 1
+        config.method.save_steps = 1
+        config.method.warmup_ratio = 0
+        config.method.backend.eval_strategy = "no"
+        config.method.backend.do_eval = False
+        config.method.backend.disable_tqdm = True
+        SFTTrainer(config).run()
+        source = config.experiment.output_dir / "checkpoints/checkpoint-2"
+        original = digest_files(source)
+        expected = load_file(source / "model.safetensors")
+        config.model.init_from = source
+        initialized = QwenModel(config.model, config.template).load()
+        actual = initialized.state_dict()
+        assert all(torch.equal(actual[name], tensor) for name, tensor in expected.items())
+        del initialized
+        config.experiment.output_dir = tmp_path / "new_full_run"
+        config.method.max_steps = 1
+        trainer = SFTTrainer(config)
+        trainer.run()
+        assert trainer.backend.state.global_step == 1
+        manifest = json.loads((config.experiment.output_dir / "manifest.json").read_text())
+        assert str(source / "config.json") in manifest["sources"]
+        optimizer = torch.load(config.experiment.output_dir / "checkpoints/checkpoint-1/optimizer.pt",
+                               map_location="cpu", weights_only=True)
+        assert all(int(value["step"]) == 1 for value in optimizer["state"].values())
+        assert digest_files(source) == original
+    finally:
+        torch.set_num_threads(threads)
+
+
+def test_full_fsdp_checkpoint_initializes_weights(config, tiny_qwen_path, tmp_path):
+    import torch
+    from torch.distributed.checkpoint.state_dict_saver import save
+    from harness_training.config import save_config
+
+    config.model.path = tiny_qwen_path
+    config.model.tuning = "full"
+    source_model = QwenModel(config.model, config.template).load()
+    with torch.no_grad():
+        source_model.get_input_embeddings().weight.add_(0.25)
+    source = tmp_path / "prior/checkpoints/checkpoint-10"
+    save({"model": source_model.state_dict()}, checkpoint_id=source / "pytorch_model_fsdp_0", no_dist=True)
+    save_config(config, source.parent.parent / "resolved_config.yaml")
+    config.model.init_from = source
+    loaded = QwenModel(config.model, config.template).load()
+    for name, value in source_model.state_dict().items():
+        assert torch.equal(loaded.state_dict()[name], value)
+
+
+def test_named_adapter_initialization_from_checkpoint_directory(config, tiny_qwen_path, tmp_path):
+    import torch
+    from peft import get_peft_model_state_dict
+
+    config.model.path = tiny_qwen_path
+    config.model.adapter.adapter_name = "custom"
+    model = QwenModel(config.model, config.template).load()
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_B" in name:
+                parameter.fill_(0.25)
+    source = tmp_path / "checkpoint-10"
+    model.save_pretrained(source)
+    expected = get_peft_model_state_dict(model, adapter_name="custom")
+    config.model.init_from = source
+    initialized = QwenModel(config.model, config.template).load()
+    actual = get_peft_model_state_dict(initialized, adapter_name="custom")
+    assert all(torch.equal(actual[name], value) for name, value in expected.items())
+
+
 def test_fsdp_qlora_transfer_between_mix_configs(hybrid_model_path, tmp_path):
     import torch
     from peft import get_peft_model_state_dict

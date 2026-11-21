@@ -1,4 +1,4 @@
-"""Training workflow: data inspection, preparation and fresh training runs."""
+"""Training workflow: data inspection, preparation, new runs and automatic resume."""
 
 import argparse
 import json

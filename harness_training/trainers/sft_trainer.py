@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 from dataclasses import fields
 from functools import partial
 from pathlib import Path
@@ -16,6 +17,7 @@ from harness_training.chat_templates.base import BaseTemplate
 from harness_training.trainers.tracking import tracking_session
 from harness_training.types import Metrics
 from .base import BaseTrainer
+from .checkpoint_helper import CheckpointMetadata, TrainingRun, write_metadata
 
 if TYPE_CHECKING:
     from accelerate.utils import FullyShardedDataParallelPlugin
@@ -56,7 +58,11 @@ class SFTTrainer(BaseTrainer):
     def run(self) -> Metrics:
         from transformers import set_seed
 
-        data = self._prepare_run()
+        TrainingConfig.model_validate(self.config.model_dump())
+        run = TrainingRun.inspect(self.config, device_num=int(os.environ.get("WORLD_SIZE", "1")))
+        if run.completed:
+            return cast(Metrics, json.loads((run.output_dir / "metrics.json").read_text(encoding="utf-8")))
+        data = self._prepare_run(initialize=run.resume_from is None)
         cfg = self.config.method
         if (cfg.backend.eval_strategy != "no" or cfg.backend.do_eval) and not data.validation:
             raise ValueError("Configured evaluation requires a nonempty validation split")
@@ -70,13 +76,17 @@ class SFTTrainer(BaseTrainer):
 
             trainer_class = LongContextSFTTrainer
             backend_options["loss_chunk_size"] = cfg.long_context.loss_chunk_size
-        with tracking_session(self.config, is_main_process=int(os.environ.get("RANK", "0")) == 0):
+        is_main_process = int(os.environ.get("RANK", "0")) == 0
+        if is_main_process:
+            run.save(completed=False)
+        with tracking_session(self.config, is_main_process=is_main_process, resume=run.existing):
             self.backend = trainer_class(
-                model=self.model.load(), args=args, processing_class=cast("ProcessorMixin", self.model.processor),
+                model=self.model.load(initialize=run.resume_from is None), args=args,
+                processing_class=cast("ProcessorMixin", self.model.processor), config_hashes=run.config_hashes,
                 data=data, template=self.template, pad_token_id=cast(int, self.model.processor.tokenizer.pad_token_id),
                 **backend_options, **cfg.trainer.model_dump(),
             )
-            result = self.backend.train()
+            result = self.backend.train(resume_from_checkpoint=str(run.resume_from) if run.resume_from else None)
             metrics: Metrics = dict(result.metrics)
             if cfg.backend.do_eval:
                 metrics.update(self.backend.evaluate())
@@ -86,17 +96,21 @@ class SFTTrainer(BaseTrainer):
                 fsdp_plugin = cast("FullyShardedDataParallelPlugin", self.backend.accelerator.state.fsdp_plugin)
                 fsdp_plugin.set_state_dict_type("FULL_STATE_DICT")
             self.backend.save_model(str(output / "final"))
+            self.backend.accelerator.wait_for_everyone()
             if self.backend.is_world_process_zero():
                 self.backend.save_metrics("train", metrics)
                 self._write_json(output / "metrics.json", metrics)
+                run.save(completed=True)
         return metrics
 
 
 class DataLoaderSFTTrainer(TRLSFTTrainer):
-    def __init__(self, *, data: DatasetBundle, template: BaseTemplate, pad_token_id: int, **kwargs):
+    def __init__(self, *, data: DatasetBundle, template: BaseTemplate, pad_token_id: int,
+                 config_hashes: dict[str, str] | None = None, **kwargs):
         self.examples = data.train + data.validation
         self.template = template
         self.pad_token_id = pad_token_id
+        self.config_hashes = config_hashes
         self._eval_dataloaders = {}
         super().__init__(
             train_dataset=SFTDataLoader.index_dataset(range(len(data.train))),
@@ -106,6 +120,40 @@ class DataLoaderSFTTrainer(TRLSFTTrainer):
                                   examples=self.examples, pad_token_id=pad_token_id),
             **kwargs,
         )
+
+    def _save_checkpoint(self, model, trial):
+        super()._save_checkpoint(model, trial)
+        if self.config_hashes is not None:
+            self.accelerator.wait_for_everyone()
+            if self.is_world_process_zero():
+                path = Path(cast(str, self.args.output_dir)) / f"checkpoint-{self.state.global_step}"
+                write_metadata(path / "checkpoint_complete.json", CheckpointMetadata(
+                    config_hashes=self.config_hashes, global_step=self.state.global_step,
+                    device_num=self.accelerator.num_processes,
+                ))
+
+    def _init_training_state(self, max_steps, num_update_steps_per_epoch, num_train_epochs,
+                             resume_from_checkpoint, trial):
+        position = super()._init_training_state(
+            max_steps, num_update_steps_per_epoch, num_train_epochs, resume_from_checkpoint, trial,
+        )
+        self.state.train_batch_size = self._train_batch_size
+        return position
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        if (checkpoint is not None and self.args.use_cpu and self.args.world_size > 1
+                and not self.is_fsdp_enabled and not self.is_deepspeed_enabled):
+            import torch
+
+            # The pinned backend passes cpu:0 to torch.load, which accepts cpu.
+            cast(torch.optim.Optimizer, self.optimizer).load_state_dict(torch.load(
+                Path(checkpoint) / "optimizer.pt", map_location="cpu", weights_only=True,
+            ))
+            cast(torch.optim.lr_scheduler.LRScheduler, self.lr_scheduler).load_state_dict(torch.load(
+                Path(checkpoint) / "scheduler.pt", map_location="cpu", weights_only=True,
+            ))
+        else:
+            super()._load_optimizer_and_scheduler(checkpoint)
 
     def _get_dataloader(self, dataset, description, batch_size, sampler_fn=None,
                         is_training=False, dataloader_key=None):

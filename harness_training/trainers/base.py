@@ -83,7 +83,7 @@ class BaseTrainer(ABC):
     def run(self) -> Metrics:
         """Run a concrete training workflow."""
 
-    def _prepare_run(self) -> DatasetBundle:
+    def _prepare_run(self, *, initialize: bool = True) -> DatasetBundle:
         # Revalidate programmatic edits before loading the Processor or weights.
         TrainingConfig.model_validate(self.config.model_dump())
         world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -96,9 +96,7 @@ class BaseTrainer(ABC):
             if torch.cuda.device_count() > 1:
                 raise ValueError("single requires one visible GPU: set CUDA_VISIBLE_DEVICES, or select ddp/fsdp")
         output = self.config.experiment.output_dir
-        if (output / "final").exists() or list((output / "checkpoints").glob("checkpoint-*")):
-            raise ValueError("Output already contains a training run; choose another output_dir")
-        self.model.validate_runtime()
+        self.model.validate_runtime(initialize=initialize)
         # Validate and measure inputs before allocating model weights.
         data = self.prepare(encode=True)
         if not data.train:
@@ -113,8 +111,9 @@ class BaseTrainer(ABC):
         manifest = build_manifest(self.config, data)
         if int(os.environ.get("RANK", "0")) == 0:
             self.save_report(data)
-            save_config(self.config, output / "resolved_config.yaml")
-            self._write_json(output / "manifest.json", manifest)
+            if not (output / "run_state.json").is_file():
+                save_config(self.config, output / "resolved_config.yaml")
+                self._write_json(output / "manifest.json", manifest)
         return data
 
     def save_report(self, data: DatasetBundle) -> None:

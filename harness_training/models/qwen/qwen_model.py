@@ -21,8 +21,9 @@ class QwenModel(BaseModel):
         self._processor: Processor | None = None
         self.model: PreTrainedModel | PeftModel | None = None
 
-    def validate_runtime(self) -> None:
-        self._validate_initialization()
+    def validate_runtime(self, *, initialize: bool = True) -> None:
+        if initialize:
+            self._validate_initialization()
         if self.long_context is None:
             return
         from importlib.metadata import version
@@ -71,12 +72,17 @@ class QwenModel(BaseModel):
                 raise ValueError("FSDP model.init_from requires the source run's resolved_config.yaml")
             prior = read_yaml(snapshot)["model"]
             current = self.config.model_dump(mode="json")
-            if any(prior[key] != current[key] for key in ("name", "path", "tuning", "lora", "adapter")):
+            keys = ["name", "path", "tuning"]
+            if self.config.tuning == "lora":
+                keys += ["lora", "adapter"]
+            if any(prior[key] != current[key] for key in keys):
                 raise ValueError("model.init_from base model, LoRA and adapter settings must match the source run")
-        elif (source / "adapter_config.json").is_file():
+        elif (self._adapter_source(source) / "adapter_config.json").is_file():
             from peft import LoraConfig
 
-            prior = LoraConfig.from_pretrained(str(source)).to_dict()
+            if self.config.tuning != "lora":
+                raise ValueError("An adapter model.init_from requires tuning: lora")
+            prior = LoraConfig.from_pretrained(str(self._adapter_source(source))).to_dict()
             base_path = prior["base_model_name_or_path"]
             if not base_path or Path(base_path).expanduser().resolve() != self.config.path.resolve():
                 raise ValueError("model.init_from base model must match model.path")
@@ -84,10 +90,19 @@ class QwenModel(BaseModel):
             ignored = {"base_model_name_or_path", "revision", "inference_mode", "peft_version", "auto_mapping"}
             if any(prior[key] != value for key, value in current.items() if key not in ignored):
                 raise ValueError("model.init_from LoRA settings must match the saved adapter")
-            if not any((source / name).is_file() for name in ("adapter_model.safetensors", "adapter_model.bin")):
+            if not any((self._adapter_source(source) / name).is_file()
+                       for name in ("adapter_model.safetensors", "adapter_model.bin")):
                 raise ValueError("model.init_from has no saved adapter weights")
+        elif (source / "config.json").is_file() and any((source / name).is_file() for name in (
+            "model.safetensors", "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json",
+        )):
+            if self.config.tuning != "full":
+                raise ValueError("A full model.init_from requires tuning: full")
         else:
-            raise ValueError("model.init_from requires adapter weights or an FSDP sharded checkpoint")
+            raise ValueError("model.init_from requires adapter weights, full model weights or an FSDP sharded checkpoint")
+
+    def _adapter_source(self, source: Path) -> Path:
+        return source if (source / "adapter_config.json").is_file() else source / self.config.adapter.adapter_name
 
     def _load_initial_weights(self) -> None:
         source = self.config.init_from
@@ -95,7 +110,7 @@ class QwenModel(BaseModel):
             return
         from peft import PeftModel, get_peft_model_state_dict, set_peft_model_state_dict
 
-        model = cast(PeftModel, self.model)
+        model = cast("PreTrainedModel | PeftModel", self.model)
         adapter = self.config.adapter
         if (source / "pytorch_model_fsdp_0/.metadata").is_file():
             from torch.distributed.checkpoint.filesystem import FileSystemReader
@@ -103,24 +118,28 @@ class QwenModel(BaseModel):
             from torch.distributed.checkpoint.state_dict_loader import load
 
             # Read only trainable tensors; frozen 27B/quantized base weights stay on disk.
-            state = get_peft_model_state_dict(model, adapter_name=adapter.adapter_name)
-            weights = {name: value.detach().cpu().clone() for name, value in state.items()}
+            if self.config.tuning == "lora":
+                state = get_peft_model_state_dict(cast(PeftModel, model), adapter_name=adapter.adapter_name)
+                weights = {name: value.detach().cpu().clone() for name, value in state.items()}
+            else:
+                weights = model.state_dict()
             metadata = FileSystemReader(source / "pytorch_model_fsdp_0").read_metadata()
             for name, value in weights.items():
                 saved = metadata.state_dict_metadata.get(f"model.{name}")
                 if not isinstance(saved, TensorStorageMetadata) or saved.size != value.shape:
                     raise ValueError(f"model.init_from missing or incompatible trainable tensor: {name}")
             load({"model": weights}, checkpoint_id=source / "pytorch_model_fsdp_0", no_dist=True)
-            set_peft_model_state_dict(model, weights, adapter_name=adapter.adapter_name,
-                                      low_cpu_mem_usage=adapter.low_cpu_mem_usage)
-        else:
+            if self.config.tuning == "lora":
+                set_peft_model_state_dict(cast(PeftModel, model), weights, adapter_name=adapter.adapter_name,
+                                          low_cpu_mem_usage=adapter.low_cpu_mem_usage)
+        elif self.config.tuning == "lora":
             from peft.utils.save_and_load import load_peft_weights
 
-            weights = load_peft_weights(str(source), device="cpu", local_files_only=True)
-            expected = get_peft_model_state_dict(model, adapter_name=adapter.adapter_name)
+            weights = load_peft_weights(str(self._adapter_source(source)), device="cpu", local_files_only=True)
+            expected = get_peft_model_state_dict(cast(PeftModel, model), adapter_name=adapter.adapter_name)
             if weights.keys() != expected.keys():
                 raise ValueError("model.init_from adapter weight keys do not match the configured model")
-            set_peft_model_state_dict(model, weights, adapter_name=adapter.adapter_name,
+            set_peft_model_state_dict(cast(PeftModel, model), weights, adapter_name=adapter.adapter_name,
                                       low_cpu_mem_usage=adapter.low_cpu_mem_usage)
 
     @property
@@ -140,15 +159,19 @@ class QwenModel(BaseModel):
                                         "longest_edge": self.template_config.max_image_pixels}
         return self._processor
 
-    def load(self) -> PreTrainedModel | PeftModel:
+    def load(self, *, initialize: bool = True) -> PreTrainedModel | PeftModel:
         if self.model is not None:
             return self.model
-        self.validate_runtime()
+        self.validate_runtime(initialize=initialize)
         import torch
         from transformers import AutoConfig, AutoModelForImageTextToText
 
+        weight_source = self.config.path
+        if (initialize and self.config.tuning == "full" and self.config.init_from is not None
+                and not (self.config.init_from / "pytorch_model_fsdp_0/.metadata").is_file()):
+            weight_source = self.config.init_from
         model_config = AutoConfig.from_pretrained(
-            str(self.config.path), local_files_only=self.config.local_files_only,
+            str(weight_source), local_files_only=self.config.local_files_only,
             trust_remote_code=self.config.trust_remote_code)
         if not model_config.model_type.startswith("qwen"):
             raise ValueError(f"Expected Qwen architecture, got {model_config.model_type}")
@@ -175,7 +198,7 @@ class QwenModel(BaseModel):
             model_config.harness_long_context = self.long_context.model_dump(mode="json")
             model_class = LongContextQwenForConditionalGeneration
         self.model = model_class.from_pretrained(
-            str(self.config.path), local_files_only=self.config.local_files_only,
+            str(weight_source), local_files_only=self.config.local_files_only,
             config=model_config,
             trust_remote_code=self.config.trust_remote_code, dtype=getattr(torch, self.config.dtype),
             attn_implementation=self.config.attention_implementation,
@@ -207,5 +230,6 @@ class QwenModel(BaseModel):
                     parameter.requires_grad_(False)
         if not any(parameter.requires_grad for parameter in self.model.parameters()):
             raise ValueError("No trainable model parameters")
-        self._load_initial_weights()
+        if initialize:
+            self._load_initial_weights()
         return self.model
