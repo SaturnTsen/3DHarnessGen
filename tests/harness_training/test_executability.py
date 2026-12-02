@@ -6,7 +6,7 @@ import torch
 from harness_training.config import ExecutabilityConfig
 from harness_training.evaluation.executability import (
     check_responses, extract_code, render_paths, run_script, summarize)
-from harness_training.training.trainer import Trainer
+from harness_training.trainers.sft_trainer import SFTTrainer
 from conftest import read_wandb_records, write_trajectory
 from test_tracking import enable_tracking
 
@@ -103,7 +103,7 @@ def test_executability_requires_script_scenes_and_evaluation(config):
 def test_generation_prompt_encodes_like_encode_prompt(config, processor):
     """The text, images and size settings handed to vLLM reproduce the training Processor's prompt tokens."""
     from harness_training.data.trajectory import TrajectoryDataset
-    from harness_training.templates.qwen import QwenTemplate
+    from harness_training.chat_templates.qwen import QwenTemplate
 
     template = QwenTemplate(config.template, processor)
     examples = TrajectoryDataset(config.data, config.experiment.scene, config.experiment.seed).prepare().train
@@ -121,7 +121,7 @@ def test_executability_skips_evaluations_between_its_steps(tmp_path):
     """Between multiples of steps the callback leaves the evaluation untouched and generates nothing."""
     from types import SimpleNamespace
 
-    from harness_training.training.executability import ExecutabilityCallback
+    from harness_training.trainers.executability import ExecutabilityCallback
 
     example = SimpleNamespace(id="sample")
     callback = ExecutabilityCallback(executability_config(steps=4), None, [example], None, tmp_path, thinking=False)
@@ -166,7 +166,7 @@ def test_tiny_training_logs_executability_to_wandb(config, tiny_hybrid_qwen_path
     config.method.backend.disable_tqdm = True
     config.model.dtype = "bfloat16"
     config.method.backend.bf16 = True
-    metrics = Trainer(config).run()
+    metrics = SFTTrainer(config).run()
     output = config.experiment.output_dir
     # Each object has two script steps; the held-out object gives two validation samples.
     assert metrics["eval_exec_samples"] == 2

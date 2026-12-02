@@ -1,6 +1,7 @@
 long_context: null
 executability: null
 backend:
+  resume_from_checkpoint: null
   accelerator_config: null
   activation_offloading: false
   adam_beta1: 0.9
@@ -31,7 +32,7 @@ backend:
   ddp_find_unused_parameters: null
   ddp_static_graph: null
   ddp_timeout: 1800
-  debug: ""
+  debug: ''
   deepspeed: null
   disable_tqdm: false
   do_eval: true
@@ -62,9 +63,9 @@ backend:
   hub_token: null
   ignore_data_skip: false
   include_for_metrics: []
-  include_num_input_tokens_seen: "no"
+  include_num_input_tokens_seen: 'no'
   label_names:
-    - labels
+  - labels
   label_smoothing_factor: 0.0
   length_column_name: length
   liger_kernel_config: null
@@ -99,7 +100,7 @@ backend:
   push_to_hub: false
   remove_unused_columns: false
   report_to:
-    - none
+  - none
   restore_callback_states_from_checkpoint: false
   router_aux_loss_coef: 0.001
   run_name: null
@@ -131,8 +132,6 @@ learning_rate: 2e-05
 logging_steps: 1
 max_steps: -1
 name: sft
-resume_from: null
-resume_policy: strict
 save_steps: 10
 save_total_limit: 2
 save_best_limit: null
@@ -143,8 +142,8 @@ trainer:
   formatting_func: null
   optimizer_cls_and_kwargs: null
   optimizers:
-    - null
-    - null
+  - null
+  - null
   peft_config: null
   preprocess_logits_for_metrics: null
   quantization_config: null

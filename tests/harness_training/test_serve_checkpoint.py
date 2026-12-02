@@ -9,8 +9,8 @@ import sys
 
 import pytest
 
-from scripts.serve_checkpoint import (
-    build_command, extract_fsdp_adapter, option_value, read_adapter_config, validate_adapter,
+from harness_training.utils.serving import (
+    build_command, extract_fsdp_adapter, option_value, validate_adapter,
 )
 
 
@@ -53,7 +53,8 @@ def digest_files(directory):
             for path in directory.rglob('*') if path.is_file()}
 
 
-def test_standard_adapter_base_override_and_passthrough(serving_checkpoint):
+@pytest.mark.parametrize('model_name', [None, 'custom-model'])
+def test_standard_adapter_base_override_and_passthrough(serving_checkpoint, model_name):
     base, checkpoint = serving_checkpoint
     config_path = checkpoint / 'adapter_config.json'
     config = json.loads(config_path.read_text())
@@ -62,10 +63,12 @@ def test_standard_adapter_base_override_and_passthrough(serving_checkpoint):
     original = digest_files(checkpoint)
     options = ['--port', '18096', '--max-model-len=73728', '--tensor-parallel-size', '1',
                '--data-parallel-size', '3', '--default-chat-template-kwargs', '{"enable_thinking":false}']
-    command, name = build_command(arguments(checkpoint, base), options)
+    args = arguments(checkpoint, base)
+    args.adapter_name = model_name
+    command, name = build_command(args, options)
     assert command[:3] == ['vllm', 'serve', str(base)]
     assert command[-len(options):] == options
-    assert name == 'training-checkpoint-7'
+    assert name == (model_name or 'training-checkpoint-7')
     modules = option_value(command, '--lora-modules')
     assert modules is not None
     assert json.loads(modules) == {
@@ -75,6 +78,7 @@ def test_standard_adapter_base_override_and_passthrough(serving_checkpoint):
     tokenizer_option = option_value(command, '--tokenizer')
     assert tokenizer_option is not None
     tokenizer = Path(tokenizer_option)
+    assert tokenizer.parent == Path(__file__).resolve().parents[2] / 'temp/vllm_adapters'
     assert (tokenizer / 'config.json').read_bytes() == (base / 'config.json').read_bytes()
     assert (tokenizer / 'tokenizer_config.json').read_bytes() == (checkpoint / 'tokenizer_config.json').read_bytes()
     assert option_value(command, '--chat-template') == str(checkpoint / 'chat_template.jinja')
@@ -141,7 +145,7 @@ def test_fsdp_config_can_come_from_training_snapshot(serving_checkpoint):
     from harness_training.config import load_config
 
     base, checkpoint = serving_checkpoint
-    config = load_config(Path(__file__).resolve().parents[2] / 'configs/exp/3DCodeVerse/sft_blender_9b_fsdp.yaml')
+    config = load_config(Path(__file__).resolve().parents[2] / 'configs/exp/3DCodeVerse/sft-blender_geo_only-r1-9b.yaml')
     config.model.path = base
     snapshot = config.model_dump(mode='json')
     (checkpoint.parent.parent / 'resolved_config.yaml').write_text(json.dumps(snapshot))
@@ -149,22 +153,24 @@ def test_fsdp_config_can_come_from_training_snapshot(serving_checkpoint):
     save({'model': expected}, checkpoint_id=checkpoint / 'pytorch_model_fsdp_0', no_dist=True)
     (checkpoint / 'adapter_config.json').unlink()
     (checkpoint / 'adapter_model.safetensors').unlink()
-    reconstructed = read_adapter_config(checkpoint, snapshot)
-    assert reconstructed['r'] == config.model.lora.rank
-    assert reconstructed['lora_alpha'] == config.model.lora.alpha
-    assert reconstructed['base_model_name_or_path'] == str(config.model.path)
     command, _ = build_command(arguments(checkpoint, base), [])
     modules = option_value(command, '--lora-modules')
     assert modules is not None
-    exported = load_file(Path(json.loads(modules)['path']) / 'adapter_model.safetensors')
+    adapter = Path(json.loads(modules)['path'])
+    assert adapter.parent == Path(__file__).resolve().parents[2] / 'temp/vllm_adapters'
+    reconstructed = json.loads((adapter / 'adapter_config.json').read_text())
+    assert reconstructed['r'] == config.model.lora.rank
+    assert reconstructed['lora_alpha'] == config.model.lora.alpha
+    assert reconstructed['base_model_name_or_path'] == str(config.model.path)
+    exported = load_file(adapter / 'adapter_model.safetensors')
     assert all(torch.equal(exported[name], value) for name, value in expected.items())
 
 
-def test_cli_dry_run_does_not_expose_api_key(serving_checkpoint):
+def test_script_dry_run_does_not_expose_api_key(serving_checkpoint):
     _, checkpoint = serving_checkpoint
     root = Path(__file__).resolve().parents[2]
     result = subprocess.run([
-        sys.executable, str(root / 'scripts/serve_checkpoint.py'),
+        sys.executable, '-m', "harness_training.cli.serve",
         '--checkpoint-path', str(checkpoint), '--dry-run', '--api-key', 'dummy-test-key',
         '--port', '18096',
     ], capture_output=True, text=True, cwd=root, timeout=60)

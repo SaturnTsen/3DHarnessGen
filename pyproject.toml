@@ -9,7 +9,6 @@ description = "Config-driven post-training on existing 3DHarnessBench trajectori
 requires-python = ">=3.12"
 dependencies = [
   "pydantic>=2.12,<3",
-  "pydantic-yaml>=1.6,<2",
   "Pillow>=11",
   "torch>=2.6",
   "transformers>=5.17,<6",
@@ -25,16 +24,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
 
-[project.scripts]
-post-train = "harness_training.cli:main"
-post-train-hydra = "harness_training.hydra_cli:main"
-
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["harness_training*"]
-
-[tool.setuptools.package-data]
-harness_training = ["training/legacy_code.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/harness_training"]

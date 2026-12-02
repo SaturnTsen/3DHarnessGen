@@ -1,18 +1,38 @@
 from __future__ import annotations
 
+from dataclasses import fields
+import hashlib
+import json
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from pydantic_yaml import parse_yaml_raw_as, to_yaml_str
+from abc import ABC, abstractmethod
+
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, field_validator, model_validator
 
 from harness_training.types import JsonObject
+
+if TYPE_CHECKING:
+    from peft import LoraConfig
 
 Scene = Literal["Single-view", "Multi-view", "ActiveVisual", "Full3DInteraction"]
 
 
 class StrictConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    def hash_payload(self, *, device_num: int) -> dict:
+        return self.model_dump(mode="json")
+
+    def config_hash(self, *, device_num: int) -> str:
+        if device_num < 1:
+            raise ValueError("device_num must be positive")
+        return hash_config(self.hash_payload(device_num=device_num))
+
+
+def hash_config(value: object) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class ExperimentConfig(StrictConfig):
@@ -46,8 +66,6 @@ class TrackingConfig(StrictConfig):
     tags: list[str]
     job_type: str
     run_id: str | None = Field(pattern=r"^[A-Za-z0-9_-]+$")
-    new_run_resume: Literal["never"]
-    checkpoint_resume: Literal["must"]
     log_model: Literal["false"]
     watch: Literal["false"]
     settings: WandbSettingsConfig
@@ -171,6 +189,19 @@ class LoRAConfig(StrictConfig):
     bias: Literal["none", "all", "lora_only"]
     backend: LoRABackendConfig
 
+    def to_peft(self) -> "LoraConfig":
+        from peft import LoraConfig, LoraRuntimeConfig
+
+        options = self.backend.model_dump(mode="json")
+        options.update(r=self.rank, lora_alpha=self.alpha, lora_dropout=self.dropout,
+                       target_modules=self.target_modules, task_type=self.task_type, bias=self.bias)
+        options["runtime_config"] = LoraRuntimeConfig(**self.backend.runtime_config.model_dump())
+        required = {field.name for field in fields(LoraConfig) if field.init}
+        if options.keys() != required:
+            raise ValueError(f"LoraConfig fields changed: missing={sorted(required - options.keys())}, "
+                             f"unknown={sorted(options.keys() - required)}")
+        return LoraConfig(**options)
+
 
 class LongContextConfig(StrictConfig):
     require_optimized_kernels: bool
@@ -235,6 +266,7 @@ class DatasetPreparationConfig(StrictConfig):
 
 
 class SFTBackendConfig(StrictConfig):
+    resume_from_checkpoint: Literal[None]
     lr_scheduler_type: str
     lr_scheduler_kwargs: JsonObject | str | None
     optim: str
@@ -423,12 +455,19 @@ class ExecutabilityConfig(StrictConfig):
         return self
 
 
-class MethodConfig(StrictConfig):
+class MethodConfig(StrictConfig, ABC):
+    name: str = Field(min_length=1)
+    use_cpu: bool
+
+    @abstractmethod
+    def validate_training(self, experiment: ExperimentConfig, model: ModelConfig, distributed: DistributedConfig,
+                          tracking: TrackingConfig) -> None:
+        """Validate the concrete method's model and runtime requirements."""
+
+
+class SFTMethodConfig(MethodConfig):
     long_context: LongContextConfig | None
     executability: ExecutabilityConfig | None
-    name: str = Field(min_length=1)
-    resume_from: Path | None
-    resume_policy: Literal["strict", "elastic"]
     backend: SFTBackendConfig
     trainer: SFTTrainerConfig
     learning_rate: float = Field(gt=0)
@@ -445,7 +484,18 @@ class MethodConfig(StrictConfig):
     save_total_limit: int = Field(gt=0)
     save_best_limit: Annotated[int, Field(gt=0)] | None
     dataloader_workers: int = Field(ge=0)
-    use_cpu: bool
+
+    def hash_payload(self, *, device_num: int) -> dict:
+        payload = self.model_dump(mode="json", exclude={"batch_size", "gradient_accumulation_steps"})
+        payload["global_batch_size"] = device_num * self.batch_size * self.gradient_accumulation_steps
+        return payload
+
+    @field_validator("name")
+    @classmethod
+    def sft_name(cls, value: str) -> str:
+        if value != "sft":
+            raise ValueError(f"Unsupported training method: {value}")
+        return value
 
     @model_validator(mode="after")
     def steps(self):
@@ -461,120 +511,133 @@ class MethodConfig(StrictConfig):
                 raise ValueError("save_best_limit requires save_steps to be a multiple of eval_steps")
         return self
 
-
-class TrainingConfig(StrictConfig):
-    schema_version: Literal[1]
-    experiment: ExperimentConfig
-    data: DataConfig
-    template: TemplateConfig
-    model: ModelConfig
-    method: MethodConfig
-    distributed: DistributedConfig
-    tracking: TrackingConfig
-
-    @model_validator(mode="after")
-    def compatible_training(self):
-        if self.method.resume_policy == "elastic":
-            backend = self.method.backend
-            if self.model.tuning != "lora" or self.model.lora.backend.modules_to_save is not None:
-                raise ValueError("Elastic resume requires LoRA without modules_to_save")
-            if backend.save_only_model or backend.ignore_data_skip or backend.dataloader_drop_last:
-                raise ValueError("Elastic resume requires full training checkpoints, data skipping and no drop_last")
-            if backend.train_sampling_strategy not in {"random", "sequential"}:
-                raise ValueError("Elastic resume supports random or sequential sampling")
-            if not backend.average_tokens_across_devices or backend.auto_find_batch_size:
-                raise ValueError("Elastic resume requires global token normalization and fixed batch sizes")
-            if backend.optim not in {"adamw_torch", "adamw_torch_fused"}:
-                raise ValueError("Elastic resume currently supports torch AdamW optimizers")
-            if backend.loss_type not in {"nll", "chunked_nll"} or backend.label_smoothing_factor != 0:
-                raise ValueError("Elastic resume requires token-normalized NLL without label smoothing")
-            if backend.use_liger_kernel or backend.activation_offloading:
-                raise ValueError("Elastic resume does not support Liger or activation offloading")
-            if backend.fsdp_config is not None and (backend.fsdp_config.version != 2
-                    or backend.fsdp_config.state_dict_type != "SHARDED_STATE_DICT"):
-                raise ValueError("Elastic resume requires FSDP2 sharded checkpoints")
-        if self.model.init_from is not None and self.model.tuning != "lora":
-            raise ValueError("model.init_from currently requires tuning: lora")
-        backend = self.method.backend
-        long_context = self.method.long_context
+    def validate_training(self, experiment: ExperimentConfig, model: ModelConfig, distributed: DistributedConfig,
+                          tracking: TrackingConfig) -> None:
+        backend = self.backend
+        if backend.save_only_model or backend.ignore_data_skip or backend.auto_find_batch_size:
+            raise ValueError("Automatic resume requires full checkpoints, data skipping and fixed batch sizes")
+        if backend.save_strategy == "no" or backend.save_on_each_node:
+            raise ValueError("Automatic resume requires checkpoint saving by the main process")
+        long_context = self.long_context
         if long_context is not None:
-            if long_context.activation_dtype != self.model.dtype:
+            if long_context.activation_dtype != model.dtype:
                 raise ValueError("long_context.activation_dtype must match model.dtype")
             if backend.loss_type != "nll" or backend.use_liger_kernel:
-                raise ValueError("long_context implements chunked NLL in the model; "
+                raise ValueError("long_context computes chunked NLL in the trainer; "
                                  "use backend.loss_type: nll and use_liger_kernel: false")
             if not backend.prediction_loss_only or backend.label_smoothing_factor != 0:
                 raise ValueError("long_context requires prediction_loss_only: true and label_smoothing_factor: 0")
-            if not self.model.freeze_vision:
+            if not model.freeze_vision:
                 raise ValueError("long_context image microbatches require freeze_vision: true")
-            if (not set(self.model.lora.target_modules) <= {"q_proj", "k_proj", "v_proj", "o_proj"}
-                    or self.model.lora.backend.modules_to_save is not None
-                    or self.model.lora.backend.target_parameters is not None):
+            if (not set(model.lora.target_modules) <= {"q_proj", "k_proj", "v_proj", "o_proj"}
+                    or model.lora.backend.modules_to_save is not None
+                    or model.lora.backend.target_parameters is not None):
                 raise ValueError("long_context supports q/k/v/o LoRA only, without modules_to_save")
-            if self.model.tuning != "lora":
+            if model.tuning != "lora":
                 raise ValueError("long_context requires tuning: lora")
-            if long_context.checkpoint_group_size is not None and not self.method.gradient_checkpointing:
+            if long_context.checkpoint_group_size is not None and not self.gradient_checkpointing:
                 raise ValueError("Grouped checkpointing requires gradient_checkpointing: true")
             if backend.gradient_checkpointing_kwargs.use_reentrant:
                 raise ValueError("long_context requires use_reentrant: false")
             if backend.activation_offloading or (backend.fsdp_config is not None and backend.fsdp_config.cpu_offload):
                 raise ValueError("long_context does not permit CPU offloading")
-            if long_context.require_optimized_kernels and self.model.attention_implementation != "sdpa":
+            if long_context.require_optimized_kernels and model.attention_implementation != "sdpa":
                 raise ValueError("Optimized long_context requires attention_implementation: sdpa")
             if backend.fsdp_config is not None and backend.fsdp_config.transformer_layer_cls_to_wrap not in (
                 None, ["LongContextQwenDecoderLayer"],
             ):
                 raise ValueError("long_context FSDP may wrap only LongContextQwenDecoderLayer; "
                                  "vision microbatches must not introduce per-image collectives")
-        if self.method.executability is not None:
-            scenes = self.experiment.scene if isinstance(self.experiment.scene, list) else [self.experiment.scene]
+        if self.executability is not None:
+            scenes = experiment.scene if isinstance(experiment.scene, list) else [experiment.scene]
             if not set(scenes) <= {"Single-view", "Multi-view"}:
                 raise ValueError("executability runs Blender scripts; it supports Single-view and Multi-view only")
             if backend.eval_strategy != "steps":
                 raise ValueError("executability requires evaluation: set eval_strategy steps")
-            if self.method.executability.steps % self.method.eval_steps:
+            if self.executability.steps % self.eval_steps:
                 raise ValueError("executability.steps must be a multiple of eval_steps")
             # vLLM generation applies the saved LoRA adapter to the base model on every process's GPU.
-            if self.distributed.strategy == "fsdp":
+            if distributed.strategy == "fsdp":
                 raise ValueError("executability supports distributed.strategy single or ddp")
-            if self.model.tuning != "lora" or self.method.use_cpu:
+            if model.tuning != "lora" or self.use_cpu:
                 raise ValueError("executability requires LoRA and GPU execution")
-            if self.model.dtype == "float32":
+            if model.dtype == "float32":
                 raise ValueError("executability requires model.dtype bfloat16 or float16: vLLM LoRA kernels")
-            executability = self.method.executability
-            if executability.vllm.max_lora_rank < self.model.lora.rank:
+            executability = self.executability
+            if executability.vllm.max_lora_rank < model.lora.rank:
                 raise ValueError("executability.vllm.max_lora_rank must be at least model.lora.rank")
             if executability.max_new_tokens >= executability.vllm.max_model_len:
                 raise ValueError("executability.max_new_tokens must leave room for the prompt in vllm.max_model_len")
         report_to = backend.report_to
-        if self.tracking.mode == "disabled":
+        if tracking.mode == "disabled":
             if report_to not in ([], ["none"], "none"):
                 raise ValueError("Disabled tracking requires report_to: [none] or []")
         elif report_to not in (["wandb"], "wandb"):
             raise ValueError("Enabled W&B tracking requires report_to: [wandb]")
-        fsdp = self.distributed.strategy == "fsdp"
+        fsdp = distributed.strategy == "fsdp"
         if fsdp != (backend.fsdp is True) or fsdp != (backend.fsdp_config is not None):
             raise ValueError("distributed.strategy and backend.fsdp/fsdp_config must agree")
-        if self.distributed.strategy != "single" and self.model.device_map is not None:
+        if distributed.strategy != "single" and model.device_map is not None:
             raise ValueError("DDP/FSDP require model.device_map: null")
-        quantization = self.model.quantization
+        quantization = model.quantization
         if quantization is not None:
-            if self.model.tuning != "lora" or self.method.use_cpu:
+            if model.tuning != "lora" or self.use_cpu:
                 raise ValueError("4-bit training requires LoRA and GPU execution")
-            if self.model.device_map is not None:
+            if model.device_map is not None:
                 raise ValueError("4-bit training requires model.device_map: null; each process selects its GPU")
-            if quantization.use_gradient_checkpointing != self.method.gradient_checkpointing:
+            if quantization.use_gradient_checkpointing != self.gradient_checkpointing:
                 raise ValueError("Quantization and method gradient_checkpointing must agree")
             if quantization.gradient_checkpointing_kwargs != backend.gradient_checkpointing_kwargs:
                 raise ValueError("Quantization and backend gradient_checkpointing_kwargs must agree")
-            if fsdp and quantization.bnb_4bit_quant_storage != self.model.dtype:
+            if fsdp and quantization.bnb_4bit_quant_storage != model.dtype:
                 raise ValueError("FSDP quantization storage must match model.dtype")
+
+
+MethodT = TypeVar("MethodT", bound=MethodConfig)
+type SupportedMethodConfig = SFTMethodConfig
+
+
+class TrainingConfig(StrictConfig, Generic[MethodT]):
+    schema_version: Literal[1]
+    experiment: ExperimentConfig
+    data: DataConfig
+    template: TemplateConfig
+    model: ModelConfig
+    method: SerializeAsAny[MethodT]
+    distributed: DistributedConfig
+    tracking: TrackingConfig
+
+    def hash_payload(self, *, device_num: int) -> dict:
+        payload = self.model_dump(mode="json")
+        payload["method"] = self.method.hash_payload(device_num=device_num)
+        return payload
+
+    def config_hashes(self, *, device_num: int) -> dict[str, str]:
+        payload = self.hash_payload(device_num=device_num)
+        return {**{name: hash_config(value) for name, value in payload.items()},
+                "config": self.config_hash(device_num=device_num)}
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def parse_method(cls, value):
+        if isinstance(value, MethodConfig):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError("method must be a mapping")
+        match value.get("name"):
+            case "sft" | None:
+                return SFTMethodConfig.model_validate(value)
+            case name:
+                raise ValueError(f"Unsupported training method: {name}")
+
+    @model_validator(mode="after")
+    def compatible_training(self):
+        self.method.validate_training(self.experiment, self.model, self.distributed, self.tracking)
         return self
 
 
-def load_config(path: str | Path, overrides: list[str] | None = None) -> TrainingConfig:
+def load_config(path: str | Path, overrides: list[str] | None = None) -> TrainingConfig[SupportedMethodConfig]:
     from hydra import compose, initialize_config_dir
-    from omegaconf import OmegaConf
 
     path = Path(path).expanduser().resolve()
     directory = Path(__file__).resolve().parents[1] / "configs"
@@ -583,19 +646,17 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> Trainin
     # Experiment entries share the config root for composition and relative paths.
     with initialize_config_dir(version_base="1.3", config_dir=str(directory)):
         composed = compose(config_name=path.relative_to(directory).as_posix(), overrides=overrides or [])
-    training = OmegaConf.masked_copy(composed, [str(key) for key in composed if key != "command"])
-    return parse_config(training, directory)
+    return parse_config(composed, directory)
 
 
-def parse_config(composed, directory: Path) -> TrainingConfig:
+def parse_config(composed, directory: Path) -> TrainingConfig[SupportedMethodConfig]:
     from omegaconf import OmegaConf
 
-    config = parse_yaml_raw_as(TrainingConfig, OmegaConf.to_yaml(composed, resolve=True))
+    config = TrainingConfig[SupportedMethodConfig].model_validate(OmegaConf.to_container(composed, resolve=True))
     for section, field in [(config.experiment, "output_dir"), (config.data, "runs_root"),
                            (config.data, "image_root"),
                            (config.model, "path"),
-                           (config.model, "init_from"),
-                           (config.method, "resume_from")]:
+                           (config.model, "init_from")]:
         value = getattr(section, field)
         if value is not None:
             expanded = value.expanduser()
@@ -607,11 +668,17 @@ def parse_config(composed, directory: Path) -> TrainingConfig:
     return config
 
 
-def save_config(config: TrainingConfig, path: Path) -> None:
-    from ruamel.yaml import YAML
+def read_yaml(path: Path) -> dict:
+    from omegaconf import OmegaConf
 
-    # Hydra uses YAML 1.1: quote strings such as "no" to preserve them on reload.
-    writer = YAML()
-    writer.version = (1, 1)
+    value = OmegaConf.to_container(OmegaConf.load(path), resolve=True)
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a YAML mapping: {path}")
+    return value
+
+
+def save_config(config: TrainingConfig, path: Path) -> None:
+    from omegaconf import OmegaConf
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(to_yaml_str(config, custom_yaml_writer=writer), encoding="utf-8")
+    OmegaConf.save(OmegaConf.create(config.model_dump(mode="json")), path, resolve=True)

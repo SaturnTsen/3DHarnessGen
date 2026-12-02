@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from harness_training.config import ExecutabilityConfig
 
 if TYPE_CHECKING:
-    from harness_training.templates.base import GenerationPrompt
+    from harness_training.chat_templates.base import GenerationPrompt
 
 
 class VLLMGenerator:

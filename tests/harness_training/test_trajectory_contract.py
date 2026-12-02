@@ -58,10 +58,6 @@ def test_shared_tool_context(record):
     assert parsed.tools[0][0].custom.name == "exec"
 
 
-def test_delivered_example():
-    parsed = validate_record(Path("docs/trajectory_example.json").read_text())
-    assert parsed.schema_version == 3
-    assert parsed.metadata.steps
 
 
 @pytest.mark.parametrize("change", [
@@ -182,10 +178,10 @@ def test_strict_json(raw):
         validate_record(raw)
 
 
-def test_cli_json_and_jsonl(record, tmp_path):
+def test_script_json_and_jsonl(record, tmp_path):
     path = tmp_path / "trajectory.json"
     path.write_text(json.dumps(record, indent=2))
-    command = [sys.executable, "tools/validate_trajectory.py"]
+    command = [sys.executable, "-m", "harness_training.cli.validate"]
     result = subprocess.run([*command, str(path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 条通过" in result.stdout

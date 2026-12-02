@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from harness_training.training.best_checkpoints import BestCheckpointsCallback
+from harness_training.trainers.best_checkpoints import BestCheckpointsCallback
 
 
 def test_keeps_best_and_latest_checkpoints(tmp_path):
