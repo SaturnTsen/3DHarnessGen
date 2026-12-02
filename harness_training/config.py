@@ -365,8 +365,67 @@ class SFTTrainerConfig(StrictConfig):
     formatting_func: Literal[None]
 
 
+class ExecutabilityRenderConfig(StrictConfig):
+    """Views rendered after a valid mesh export, as in the 3DCodePerception RL reward."""
+
+    engine: Literal["CYCLES", "BLENDER_EEVEE"]
+    device: Literal["GPU", "CPU"]
+    # CUDA_VISIBLE_DEVICES of the Blender processes.
+    gpus: str = Field(min_length=1)
+    samples: int = Field(gt=0)
+    resolution: int = Field(gt=0)
+    azimuths: list[float] = Field(min_length=1)
+    # Rendering starts its own time limit once the mesh is exported.
+    timeout: float = Field(gt=0)
+    # Validation samples whose renders are uploaded to W&B after each evaluation.
+    logged_samples: int = Field(ge=0)
+
+
+class ExecutabilityVLLMConfig(StrictConfig):
+    """The vLLM engine that generates validation replies on each training process's GPU.
+
+    It loads the base model in model.dtype and applies the current LoRA adapter per evaluation;
+    between evaluations it sleeps, releasing its GPU memory to training.
+    """
+
+    # Share of the whole GPU the engine may use while awake: weights, activations and KV cache.
+    gpu_memory_utilization: float = Field(gt=0, lt=1)
+    # Prompt plus reply tokens of one sequence.
+    max_model_len: int = Field(gt=0)
+    max_num_seqs: int = Field(gt=0)
+    # One of vLLM's supported ranks (1, 8, 16, 32, ...), at least model.lora.rank.
+    max_lora_rank: int = Field(gt=0)
+    enforce_eager: bool
+    seed: int
+
+
+class ExecutabilityConfig(StrictConfig):
+    """Generate a reply for every validation sample and run its Blender code after each evaluation."""
+
+    # Runs at the evaluations whose global step is a multiple of steps, including step 0 (eval_on_start).
+    steps: int = Field(gt=0)
+    blender: Path
+    blender_threads: int = Field(gt=0)
+    script_timeout: float = Field(gt=0)
+    max_parallel: int = Field(gt=0)
+    max_new_tokens: int = Field(gt=0)
+    do_sample: bool
+    temperature: float = Field(gt=0)
+    top_p: float = Field(gt=0, le=1)
+    top_k: int = Field(ge=0)
+    vllm: ExecutabilityVLLMConfig
+    render: ExecutabilityRenderConfig
+
+    @model_validator(mode="after")
+    def absolute_blender(self):
+        if not self.blender.is_absolute():
+            raise ValueError("executability.blender must be an absolute path")
+        return self
+
+
 class MethodConfig(StrictConfig):
     long_context: LongContextConfig | None
+    executability: ExecutabilityConfig | None
     name: str = Field(min_length=1)
     resume_from: Path | None
     resume_policy: Literal["strict", "elastic"]
@@ -384,6 +443,7 @@ class MethodConfig(StrictConfig):
     save_steps: int = Field(gt=0)
     eval_steps: int = Field(gt=0)
     save_total_limit: int = Field(gt=0)
+    save_best_limit: Annotated[int, Field(gt=0)] | None
     dataloader_workers: int = Field(ge=0)
     use_cpu: bool
 
@@ -391,6 +451,14 @@ class MethodConfig(StrictConfig):
     def steps(self):
         if self.max_steps == 0:
             raise ValueError("max_steps must be -1 or positive")
+        if self.save_best_limit is not None:
+            backend = self.backend
+            if backend.metric_for_best_model is None or backend.greater_is_better is None:
+                raise ValueError("save_best_limit requires metric_for_best_model and greater_is_better")
+            if backend.eval_strategy == "no" or backend.eval_strategy != backend.save_strategy:
+                raise ValueError("save_best_limit requires matching evaluation and save strategies")
+            if backend.save_strategy == "steps" and self.save_steps % self.eval_steps:
+                raise ValueError("save_best_limit requires save_steps to be a multiple of eval_steps")
         return self
 
 
@@ -458,6 +526,26 @@ class TrainingConfig(StrictConfig):
             ):
                 raise ValueError("long_context FSDP may wrap only LongContextQwenDecoderLayer; "
                                  "vision microbatches must not introduce per-image collectives")
+        if self.method.executability is not None:
+            scenes = self.experiment.scene if isinstance(self.experiment.scene, list) else [self.experiment.scene]
+            if not set(scenes) <= {"Single-view", "Multi-view"}:
+                raise ValueError("executability runs Blender scripts; it supports Single-view and Multi-view only")
+            if backend.eval_strategy != "steps":
+                raise ValueError("executability requires evaluation: set eval_strategy steps")
+            if self.method.executability.steps % self.method.eval_steps:
+                raise ValueError("executability.steps must be a multiple of eval_steps")
+            # vLLM generation applies the saved LoRA adapter to the base model on every process's GPU.
+            if self.distributed.strategy == "fsdp":
+                raise ValueError("executability supports distributed.strategy single or ddp")
+            if self.model.tuning != "lora" or self.method.use_cpu:
+                raise ValueError("executability requires LoRA and GPU execution")
+            if self.model.dtype == "float32":
+                raise ValueError("executability requires model.dtype bfloat16 or float16: vLLM LoRA kernels")
+            executability = self.method.executability
+            if executability.vllm.max_lora_rank < self.model.lora.rank:
+                raise ValueError("executability.vllm.max_lora_rank must be at least model.lora.rank")
+            if executability.max_new_tokens >= executability.vllm.max_model_len:
+                raise ValueError("executability.max_new_tokens must leave room for the prompt in vllm.max_model_len")
         report_to = backend.report_to
         if self.tracking.mode == "disabled":
             if report_to not in ([], ["none"], "none"):

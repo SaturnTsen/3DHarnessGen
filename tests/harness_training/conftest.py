@@ -103,6 +103,8 @@ def config(tmp_path):
     config.data.validation_fraction = 0
     config.data.test_fraction = 0
     config.model.dtype = "float32"
+    # vLLM generation needs a GPU and half precision; executability tests enable it explicitly.
+    config.method.executability = None
     config.method.backend.bf16 = False
     config.method.backend.fp16 = False
     config.method.backend.dataloader_pin_memory = False

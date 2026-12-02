@@ -16,8 +16,8 @@ from harness_training.data.base import PreparationWorkers, SerialPreparationWork
 def config_identity(config: TrainingConfig) -> dict:
     result = config.model_dump(mode="json")
     result["experiment"].pop("output_dir")
-    for field in ("max_steps", "epochs", "logging_steps", "save_steps", "eval_steps", "save_total_limit",
-                  "dataloader_workers", "resume_from"):
+    for field in ("max_steps", "epochs", "logging_steps", "save_steps", "eval_steps", "save_total_limit", "save_best_limit",
+                  "dataloader_workers", "resume_from", "executability"):
         result["method"].pop(field)
     return result
 

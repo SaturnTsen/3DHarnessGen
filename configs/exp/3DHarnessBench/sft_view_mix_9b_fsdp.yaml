@@ -1,55 +1,148 @@
 # @package _global_
 # Inherit common configuration groups only; never inherit another task entrypoint.
 defaults:
-- /data: trajectory
-- /template: qwen
-- /model: qwen35_9b
-- /method: sft
-- /scene: single_view
-- /tuning: lora
-- /quantization: 4bit
-- /distributed: fsdp
-- /tracking: wandb
-- /command: default
-- _self_
+  - /data: trajectory
+  - /template: qwen
+  - /model: qwen35_9b
+  - /method: sft
+  - /scene: single_view
+  - /tuning: lora
+  - /quantization: 4bit
+  - /distributed: ddp
+  - /tracking: wandb
+  - /command: default
+  - _self_
 schema_version: 1
 experiment:
-  name: sft_view_mix_qwen35_9b_qlora_fsdp
-  output_dir: ../outputs/post_training/View-mix/qwen35_9b_qlora_fsdp_epoch1_v1
+  name: sft_view_mix_qwen35_9b_v3
+  output_dir: ../outputs/post_training/View-mix/qwen35_9b_qlora_fsdp_epoch1_v3
+  seed: 42
   scene:
-  - Single-view
-  - Multi-view
+    - Single-view
+    - Multi-view
 data:
+  files: null
+  image_root: null
+  runs_root: ../3DHarnessBench/runs
+  source_model: gpt-6-astra
+  instances: null
+  validation_fraction: 0.01
+  test_fraction: 0
+  missing_images: skip_sample
+  verify_images: true
   accepted_statuses:
-  - OK
-  - UNKNOWN
+    - OK
+    - UNKNOWN
+  include_final_reply: true
+template:
+  enable_thinking: false
+  max_length: 360000
+  min_image_pixels: 65536
+  max_image_pixels: 262144
+model:
+  # 路径和上下文长度随模型配置组切换；qwen35_9b 为 ~/models/Qwen3.5-9B、73728。
+  init_from: null
+  dtype: bfloat16
+  freeze_vision: true
+  attention_implementation: sdpa
+  lora:
+    rank: 16
+    alpha: 32
+    dropout: 0.05
+    target_modules:
+      - q_proj
+      - k_proj
+      - v_proj
+      - o_proj
+    task_type: CAUSAL_LM
+    bias: none
 method:
   long_context: null
+  # After each evaluation, generate a reply for every validation sample and run its Blender code.
+  executability:
+    # Evaluations at multiples of this global step also run executability; a multiple of eval_steps.
+    steps: 40
+    blender: /home/ubuntu/.local/bin/blender
+    blender_threads: 4
+    script_timeout: 60
+    max_parallel: 6
+    max_new_tokens: 20000
+    # Greedy decoding, as in the RL validation rollouts; top_k 0 disables top-k filtering.
+    do_sample: false
+    temperature: 1.0
+    top_p: 1.0
+    top_k: 0
+    # Each training process's GPU holds one vLLM engine; it sleeps while training runs.
+    vllm:
+      # Measured on an A6000 for Qwen3.5-9B in bf16: 17.8 GiB weights, about 8.6 GiB KV cache.
+      gpu_memory_utilization: 0.6
+      max_model_len: 65536
+      max_num_seqs: 8
+      max_lora_rank: 16
+      enforce_eager: false
+      seed: 42
+    render:
+      engine: CYCLES
+      device: GPU
+      gpus: "0,1"
+      samples: 64
+      resolution: 512
+      azimuths: [45, 135, 225, 315]
+      timeout: 120
+      logged_samples: 8
   batch_size: 1
   dataloader_workers: 0
-  epochs: 1.0
-  eval_steps: 10
+  epochs: 50.0
+  eval_steps: 20
   gradient_accumulation_steps: 8
   gradient_checkpointing: true
-  learning_rate: 2.0e-05
+  learning_rate: 1.0e-05
   logging_steps: 1
   max_steps: -1
   name: sft
   resume_from: null
-  save_steps: 10
-  save_total_limit: 2
+  resume_policy: strict
+  save_steps: 20
+  # 保留最近 1 个 checkpoint 用于断点续训，另外保留验证 token accuracy 最高的 3 个。
+  save_total_limit: 1
+  save_best_limit: 3
   use_cpu: false
   warmup_ratio: 0.03
   weight_decay: 0.01
   backend:
+    eval_on_start: true
+    optim: adamw_torch_fused
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    adam_epsilon: 1.0e-08
+    lr_scheduler_type: linear
+    max_grad_norm: 1.0
+    bf16: true
+    fp16: false
+    tf32: false
+    gradient_checkpointing_kwargs:
+      use_reentrant: false
+    do_train: true
+    do_eval: true
+    eval_strategy: steps
+    per_device_eval_batch_size: 1
+    eval_accumulation_steps: null
+    logging_strategy: steps
+    save_strategy: steps
+    save_only_model: false
+    load_best_model_at_end: false
+    metric_for_best_model: mean_token_accuracy
+    greater_is_better: true
+    dataloader_pin_memory: true
+    dataloader_drop_last: false
     loss_type: chunked_nll
     prediction_loss_only: true
     skip_memory_metrics: false
 tracking:
   group: View-mix
   tags:
-  - Single-view
-  - Multi-view
-  - mix
-  - lora
-  - fsdp
+    - Single-view
+    - Multi-view
+    - mix
+    - lora
+    - ddp

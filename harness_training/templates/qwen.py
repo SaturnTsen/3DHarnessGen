@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from harness_training.types import ChatMessage, Processor, TensorInputs, ToolSchema
 from harness_training.config import TemplateConfig
 from harness_training.data.base import TrainingExample
 from harness_training.data.contract import AdditionalTools, CustomToolCall, ImageBlock, TextFormat, GrammarFormat
-from .base import BaseTemplate, RenderedExample, SampleTooLong, TemplateError
+from .base import BaseTemplate, GenerationPrompt, RenderedExample, SampleTooLong, TemplateError
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
 
 
 class QwenTemplate(BaseTemplate):
@@ -81,20 +84,39 @@ class QwenTemplate(BaseTemplate):
             raise TemplateError("Chat template changes the prompt when the target is appended")
         return RenderedExample(prompt, text, tuple(images))
 
-    def encode(self, example: TrainingExample) -> TensorInputs:
-        import torch
+    def _images(self, paths: tuple[Path, ...]) -> list[Image]:
         from PIL import Image
 
-        rendered = self.render(example)
         decoded = []
-        for path in rendered.images:
+        for path in paths:
             with Image.open(path) as image:
                 decoded.append(image.convert(self.config.image_mode))
+        return decoded
+
+    def _process(self, text: str, images: tuple[Path, ...]) -> TensorInputs:
+        decoded = self._images(images)
         # Pass every encoding setting explicitly, including tool screenshots.
-        full = dict(self.processor(
-            text=[rendered.text], images=decoded or None, return_tensors=self.config.return_tensors,
+        return dict(self.processor(
+            text=[text], images=decoded or None, return_tensors=self.config.return_tensors,
             add_special_tokens=self.config.add_special_tokens, padding=self.config.padding,
             truncation=self.config.truncation))
+
+    def encode_prompt(self, example: TrainingExample) -> TensorInputs:
+        rendered = self.render(example)
+        # The prompt holds every image: images never follow the target reply.
+        return self._process(rendered.prompt, rendered.images)
+
+    def generation_prompt(self, example: TrainingExample) -> GenerationPrompt:
+        rendered = self.render(example)
+        # The same pixel bounds QwenModel sets on the training Processor.
+        size = {"shortest_edge": self.config.min_image_pixels, "longest_edge": self.config.max_image_pixels}
+        return GenerationPrompt(rendered.prompt, self._images(rendered.images), {"size": size})
+
+    def encode(self, example: TrainingExample) -> TensorInputs:
+        import torch
+
+        rendered = self.render(example)
+        full = self._process(rendered.text, rendered.images)
         parts = rendered.prompt.split(self.processor.image_token)
         if len(parts) - 1 != len(rendered.images):
             raise TemplateError("Prompt image placeholders do not match images")

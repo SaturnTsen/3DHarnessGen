@@ -37,7 +37,7 @@ class SFTMethod(BaseTrainingMethod):
             gradient_accumulation_steps=cfg.gradient_accumulation_steps,
             gradient_checkpointing=cfg.gradient_checkpointing,
             warmup_steps=cfg.warmup_ratio, weight_decay=cfg.weight_decay,
-            logging_steps=cfg.logging_steps, save_steps=cfg.save_steps, save_total_limit=cfg.save_total_limit,
+            logging_steps=cfg.logging_steps, save_steps=cfg.save_steps, save_total_limit=cfg.save_total_limit if cfg.save_best_limit is None else None,
             eval_steps=cfg.eval_steps, use_cpu=cfg.use_cpu, dataloader_num_workers=cfg.dataloader_workers,
             seed=self.seed, resume_from_checkpoint=str(resume_from) if resume_from else None,
         )
@@ -53,6 +53,7 @@ class SFTMethod(BaseTrainingMethod):
         from trl import SFTTrainer
         from transformers import ProgressCallback, set_seed
 
+        from harness_training.training.best_checkpoints import BestCheckpointsCallback
         from harness_training.training.progress import ResumeProgressCallback
 
         if not data.train:
@@ -91,6 +92,18 @@ class SFTMethod(BaseTrainingMethod):
         if not args.disable_tqdm:
             backend.remove_callback(ProgressCallback)
             backend.add_callback(ResumeProgressCallback)
+        if cfg.save_best_limit is not None:
+            # The callback replaces backend rotation, which keeps only one best checkpoint.
+            backend.add_callback(BestCheckpointsCallback(cfg.save_best_limit, cfg.save_total_limit))
+        if cfg.executability is not None:
+            from harness_training.evaluation.generation import VLLMGenerator
+            from harness_training.training.executability import ExecutabilityCallback
+
+            # The training model is already loaded; see VLLMGenerator for why the order matters.
+            generator = VLLMGenerator(model.config.path, model.config.dtype, cfg.executability)
+            backend.add_callback(ExecutabilityCallback(
+                cfg.executability, template, data.validation, generator, output_dir,
+                thinking=template.config.enable_thinking))
         result = backend.train(resume_from_checkpoint=str(resume_from) if resume_from else None)
         metrics: Metrics = dict(result.metrics)
         if cfg.backend.do_eval:
