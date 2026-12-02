@@ -91,7 +91,7 @@ def test_model_preset_keeps_explicit_parallel_and_training_settings():
 def test_official_9b_config_selects_model_and_training_mode():
     config = load_config(ROOT / "configs/exp/3DHarnessBench/sft_view_mix_9b_fsdp.yaml")
     assert config.model.path == Path.home() / "models/Qwen3.5-9B"
-    assert config.distributed.strategy == "fsdp"
+    assert config.distributed.strategy == "ddp"
     assert config.model.quantization is not None
     assert config.model.quantization.bnb_4bit_quant_type == "nf4"
     assert config.method.backend.bf16 is True
@@ -105,6 +105,7 @@ def test_composition_paths_ignore_working_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = load_config(ROOT / "configs/exp/3DHarnessBench/sft_view_mix_9b_fsdp.yaml", [
         "scene=active_visual", "distributed=fsdp", "quantization=4bit", "method.learning_rate=0.001",
+        "method.executability=null",
         "experiment.scene=ActiveVisual", "model=qwen38_27b",
         "experiment.output_dir=../outputs/post_training/ActiveVisual/test",
         "model.init_from=../outputs/previous/final", "method.resume_from=../outputs/previous/checkpoints/checkpoint-1",
@@ -139,7 +140,7 @@ def test_snapshot_preserves_yaml_boolean_like_strings(config, tmp_path):
     (["distributed=fsdp", "method.backend.fsdp_config.activation_checkpointing=true"], "checkpointing"),
     (["quantization=4bit", "tuning=full"], "LoRA"),
     (["quantization=4bit", "method.use_cpu=true"], "GPU"),
-    (["distributed=fsdp", "quantization=4bit", "model.dtype=float32"], "storage"),
+    (["distributed=fsdp", "quantization=4bit", "model.dtype=float32", "method.executability=null"], "storage"),
 ])
 def test_incompatible_combinations_fail_before_loading(overrides, message):
     with pytest.raises(ValidationError, match=message):

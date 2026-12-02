@@ -87,7 +87,7 @@ def test_small_qwen_sft_save_and_resume(config, processor, tmp_path, scene, loss
         config.method = config.method.model_copy(update={
             "max_steps": 1, "batch_size": 1, "gradient_accumulation_steps": 1,
             "learning_rate": .01, "gradient_checkpointing": False, "logging_steps": 1,
-            "save_steps": 1, "warmup_ratio": 0, "use_cpu": True,
+            "save_steps": 1, "eval_steps": 1, "warmup_ratio": 0, "use_cpu": True,
         })
         if scene == "ActiveVisual":
             from test_templates import interactive_record
