@@ -164,6 +164,7 @@ def test_tiny_training_logs_executability_to_wandb(config, tiny_hybrid_qwen_path
         "logging_steps": 1, "save_steps": 1, "eval_steps": 1, "warmup_ratio": 0, "use_cpu": False,
         "executability": executability_config()})
     config.method.backend.disable_tqdm = True
+    config.method.backend.eval_on_start = True
     config.model.dtype = "bfloat16"
     config.method.backend.bf16 = True
     metrics = SFTTrainer(config).run()
