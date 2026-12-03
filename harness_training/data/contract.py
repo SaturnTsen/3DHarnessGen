@@ -12,7 +12,6 @@ from pathlib import PurePosixPath
 from typing import Annotated, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationInfo, field_validator, model_validator
-from pydantic_yaml import parse_yaml_raw_as
 
 def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
@@ -412,8 +411,4 @@ class Trajectory(BaseModelStrict):
 
 
 def validate_record(raw: str, *, explicit_image_root: bool = False) -> Trajectory:
-    # Require JSON syntax before using the project's YAML/Pydantic reader.
-    value = load_json(raw)
-    if explicit_image_root:
-        return Trajectory.model_validate(value, context={"explicit_image_root": True})
-    return parse_yaml_raw_as(Trajectory, json.dumps(value, ensure_ascii=False))
+    return Trajectory.model_validate(load_json(raw), context={"explicit_image_root": explicit_image_root})

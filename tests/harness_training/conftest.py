@@ -92,10 +92,11 @@ def tiny_qwen_path(processor, tmp_path_factory):
 @pytest.fixture
 def config(tmp_path):
     write_trajectory(tmp_path / "runs")
-    config = load_config(Path(__file__).resolve().parents[2] / "configs/exp/3DHarnessBench/sft_view_mix_9b_fsdp.yaml", [
+    config = load_config(Path(__file__).resolve().parents[2] / "configs/exp/3DCodeVerse/sft-blender_geo_only-r1-9b.yaml", [
         "experiment.scene=Single-view", "model=qwen38_27b",
         "tracking=disabled", "distributed=single", "quantization=none",
         "method.long_context=null", "model.attention_implementation=sdpa",
+        "data.files=null", "data.image_root=null",
     ])
     config.experiment.name = "test"
     config.experiment.output_dir = tmp_path / "output"
@@ -103,6 +104,8 @@ def config(tmp_path):
     config.data.validation_fraction = 0
     config.data.test_fraction = 0
     config.model.dtype = "float32"
+    # vLLM generation needs a GPU and half precision; executability tests enable it explicitly.
+    config.method.executability = None
     config.method.backend.bf16 = False
     config.method.backend.fp16 = False
     config.method.backend.dataloader_pin_memory = False
