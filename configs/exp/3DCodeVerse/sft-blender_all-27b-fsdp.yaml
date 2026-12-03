@@ -14,8 +14,8 @@ defaults:
 - _self_
 schema_version: 1
 experiment:
-  name: sft_blender_geo_qwen38_27b_qlora_fsdp
-  output_dir: ../../../outputs/post_training/Blender_geo/qwen38_27b_qlora_fsdp_epoch1_v1
+  name: sft_blender_all_qwen38_27b_qlora_fsdp
+  output_dir: ../outputs/post_training/Blender_all/qwen38_27b_qlora_fsdp_epoch1_v1
   scene:
   - Single-view
   - Multi-view
@@ -24,8 +24,10 @@ data:
   - OK
   - UNKNOWN
   files:
-  - ../../../3dcodeverse/bioinspired3d/bpy_structures_geo_llamafactory_img/trajectory.jsonl
-  - ../../../3dcodeverse/3dcodebench/instances_geo_llamafactory_img/trajectory.jsonl
+  - ../3dcodeverse/bioinspired3d/bpy_structures_geo_llamafactory_img/trajectory.jsonl
+  - ../3dcodeverse/3dcodebench/instances_geo_llamafactory_img/trajectory.jsonl
+  - ../3dcodeverse/bioinspired3d/bpy_structures_tex_llamafactory_img/trajectory.jsonl
+  - ../3dcodeverse/3dcodebench/instances_tex_llamafactory_img/trajectory.jsonl
   image_root: ..
   test_fraction: 0.0
   validation_fraction: 0.007680491551459293
