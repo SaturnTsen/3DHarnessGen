@@ -21,6 +21,7 @@ from .best_checkpoints import BestCheckpointsCallback
 from .checkpoint_helper import CheckpointMetadata, TrainingRun, write_metadata
 
 if TYPE_CHECKING:
+    from torch.nn import Module
     from accelerate.utils import FullyShardedDataParallelPlugin
     from datasets import Dataset
     from transformers.processing_utils import ProcessorMixin
@@ -87,6 +88,8 @@ class SFTTrainer(BaseTrainer):
                 model=self.model.load(initialize=run.resume_from is None), args=args,
                 processing_class=cast("ProcessorMixin", self.model.processor), config_hashes=run.config_hashes,
                 data=data, template=self.template, pad_token_id=cast(int, self.model.processor.tokenizer.pad_token_id),
+                autocast_adapter_dtype=(self.config.model.tuning == "lora"
+                                        and self.config.model.adapter.autocast_adapter_dtype),
                 **backend_options, **cfg.trainer.model_dump(),
             )
             if cfg.save_best_limit is not None:
@@ -120,6 +123,7 @@ class SFTTrainer(BaseTrainer):
 
 class DataLoaderSFTTrainer(TRLSFTTrainer):
     def __init__(self, *, data: DatasetBundle, template: BaseTemplate, pad_token_id: int,
+                 autocast_adapter_dtype: bool,
                  config_hashes: dict[str, str] | None = None, **kwargs):
         self.examples = data.train + data.validation
         self.template = template
@@ -134,6 +138,18 @@ class DataLoaderSFTTrainer(TRLSFTTrainer):
                                   examples=self.examples, pad_token_id=pad_token_id),
             **kwargs,
         )
+        # TRL downcasts quantized models' trainable parameters to BF16 during
+        # initialization, overriding PEFT's configured FP32 adapter storage.
+        # Restore it before Adam creates its parameter and moment states so
+        # small updates accumulate instead of disappearing in BF16 rounding.
+        model = cast("Module", self.model)
+        if autocast_adapter_dtype and (
+            getattr(model, "is_loaded_in_4bit", False)
+            or getattr(model, "is_loaded_in_8bit", False)
+        ):
+            for parameter in model.parameters():
+                if parameter.requires_grad:
+                    parameter.data = parameter.data.float()
 
     def _save_checkpoint(self, model, trial):
         super()._save_checkpoint(model, trial)
