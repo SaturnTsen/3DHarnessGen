@@ -1,0 +1,71 @@
+# @package _global_
+# Inherit common configuration groups only; never inherit another task entrypoint.
+defaults:
+- /data: trajectory
+- /template: qwen
+- /model: qwen38_27b
+- /method: sft
+- /scene: multi_view
+- /tuning: lora
+- /quantization: 4bit
+- /distributed: fsdp
+- /tracking: wandb
+- /command: default
+- _self_
+schema_version: 1
+experiment:
+  name: sft_blender_all_qwen38_27b_qlora_fsdp
+  output_dir: ../outputs/post_training/Blender_all/qwen38_27b_qlora_fsdp_epoch1_v1
+  scene:
+  - Single-view
+  - Multi-view
+data:
+  accepted_statuses:
+  - OK
+  - UNKNOWN
+  files:
+  - ../3dcodeverse/bioinspired3d/bpy_structures_geo_llamafactory_img/trajectory.jsonl
+  - ../3dcodeverse/3dcodebench/instances_geo_llamafactory_img/trajectory.jsonl
+  - ../3dcodeverse/bioinspired3d/bpy_structures_tex_llamafactory_img/trajectory.jsonl
+  - ../3dcodeverse/3dcodebench/instances_tex_llamafactory_img/trajectory.jsonl
+  image_root: ..
+  test_fraction: 0.0
+  validation_fraction: 0.007680491551459293
+model:
+  max_length: 120000
+method:
+  long_context:
+    require_optimized_kernels: true
+    activation_dtype: bfloat16
+    checkpoint_group_size: 8
+    mlp_chunk_size: 2048
+    vision_batch_size: 2
+    loss_chunk_size: 256
+  batch_size: 1
+  dataloader_workers: 0
+  epochs: 2.0
+  eval_steps: 20
+  gradient_accumulation_steps: 8
+  gradient_checkpointing: true
+  learning_rate: 2.0e-05
+  logging_steps: 1
+  max_steps: -1
+  name: sft
+  resume_from: null
+  save_steps: 20
+  save_total_limit: 2
+  use_cpu: false
+  warmup_ratio: 0.03
+  weight_decay: 0.01
+  backend:
+    loss_type: nll
+    prediction_loss_only: true
+    skip_memory_metrics: false
+tracking:
+  group: Blender
+  tags:
+  - Blender
+  - mix
+  - lora
+  - fsdp
+
