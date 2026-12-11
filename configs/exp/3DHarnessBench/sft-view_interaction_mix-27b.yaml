@@ -120,7 +120,7 @@ model:
   trust_remote_code: false
   tuning: lora
   use_cache: false
-  path: ~/models/Qwen3.8-27B
+  path: /home/ubuntu/models/Qwen3.8-27B
   max_length: 147456
   quantization:
     bnb_4bit_compute_dtype: bfloat16
