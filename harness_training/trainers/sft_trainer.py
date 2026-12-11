@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from datasets import Dataset
     from transformers.processing_utils import ProcessorMixin
     from trl.trainer.sft_config import SFTConfig
+    from .parallel_sft_trainer import ParallelSFTTrainer
 
 
 class SFTTrainer(BaseTrainer):
@@ -33,9 +34,24 @@ class SFTTrainer(BaseTrainer):
         if config.method.name != "sft":
             raise ValueError(f"Unsupported training method: {config.method.name}")
         super().__init__(config)
-        self.backend: DataLoaderSFTTrainer | None = None
+        self.backend: DataLoaderSFTTrainer | ParallelSFTTrainer | None = None
+
+    def validate_parallel_runtime(self) -> None:
+        parallel = self.config.method.backend.parallelism_config
+        if parallel is None:
+            return
+        TrainingConfig.model_validate(self.config.model_dump())
+        expected = parallel.dp_replicate_size * parallel.dp_shard_size * parallel.tp_size * parallel.cp_size
+        if int(os.environ.get('WORLD_SIZE', '1')) != expected:
+            raise ValueError(f'TP/CP topology requires torchrun WORLD_SIZE={expected}')
 
     def build_arguments(self, output_dir: Path) -> SFTConfig:
+        self.validate_parallel_runtime()
+        from trl.trainer.sft_config import SFTConfig
+
+        return SFTConfig(**self._argument_options(output_dir))
+
+    def _argument_options(self, output_dir: Path) -> dict:
         from trl.trainer.sft_config import SFTConfig
 
         cfg = self.config.method
@@ -57,12 +73,15 @@ class SFTTrainer(BaseTrainer):
         if options.keys() != required:
             raise ValueError(f"SFTConfig fields changed: missing={sorted(required - options.keys())}, "
                              f"unknown={sorted(options.keys() - required)}")
-        return SFTConfig(**options)
+        return options
 
     def run(self) -> Metrics:
         from transformers import set_seed
 
+        self.validate_parallel_runtime()
         TrainingConfig.model_validate(self.config.model_dump())
+        if self.config.method.backend.parallelism_config is not None:
+            return self._run_parallel()
         run = TrainingRun.inspect(self.config, device_num=int(os.environ.get("WORLD_SIZE", "1")))
         if run.completed:
             return cast(Metrics, json.loads((run.output_dir / "metrics.json").read_text(encoding="utf-8")))
@@ -119,6 +138,58 @@ class SFTTrainer(BaseTrainer):
                 self._write_json(output / "metrics.json", metrics)
                 run.save(completed=True)
         return metrics
+
+    def _run_parallel(self) -> Metrics:
+        from datetime import timedelta
+        import torch
+        import torch.distributed as dist
+        from transformers import set_seed
+        from harness_training.distributed.topology import ParallelTopology
+        from .parallel_sft_trainer import ParallelSFTTrainer
+
+        cfg = self.config.method
+        self._argument_options(self.config.experiment.output_dir)
+        parallel = cfg.backend.parallelism_config
+        device_type = 'cpu' if cfg.use_cpu else 'cuda'
+        if device_type == 'cuda':
+            torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
+            torch.backends.cuda.matmul.allow_tf32 = cfg.backend.tf32
+            torch.backends.cudnn.allow_tf32 = cfg.backend.tf32
+        owns_group = not dist.is_initialized()
+        if owns_group:
+            dist.init_process_group('gloo' if cfg.use_cpu else 'nccl',
+                                    timeout=timedelta(seconds=cfg.backend.ddp_timeout))
+        try:
+            topology = ParallelTopology.create(data_size=1, context_size=parallel.cp_size,
+                                               tensor_size=parallel.tp_size, device_type=device_type)
+            run = TrainingRun.inspect(self.config, device_num=topology.data_size)
+            if run.completed:
+                return cast(Metrics, json.loads((run.output_dir / 'metrics.json').read_text()))
+            set_seed(self.config.experiment.seed)
+            data = self._prepare_run(initialize=run.resume_from is None)
+            if (cfg.backend.eval_strategy != 'no' or cfg.backend.do_eval) and not data.validation:
+                raise ValueError('Configured evaluation requires a nonempty validation split')
+            # All model-parallel ranks must see exactly the same ordered sample index.
+            signatures = [None] * dist.get_world_size()
+            dist.all_gather_object(signatures, {
+                'sources': data.source_hashes,
+                'samples': [(e.id, data.target_counts[e.id]) for e in data.train + data.validation]})
+            if any(value != signatures[0] for value in signatures):
+                raise ValueError('Model-parallel ranks prepared different training data or labels')
+            model = self.model.load_parallel(topology, initialize=run.resume_from is None)
+            if not cfg.use_cpu:
+                torch.cuda.empty_cache()
+            if dist.get_rank() == 0:
+                run.save(completed=False)
+            dist.barrier()
+            with tracking_session(self.config, is_main_process=dist.get_rank() == 0, resume=run.existing):
+                self.backend = ParallelSFTTrainer(
+                    config=self.config, model=model, topology=topology, data=data,
+                    template=self.template, processor=self.model.processor, run=run)
+                return self.backend.train()
+        finally:
+            if owns_group:
+                dist.destroy_process_group()
 
 
 class DataLoaderSFTTrainer(TRLSFTTrainer):

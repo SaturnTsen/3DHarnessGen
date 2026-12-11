@@ -100,6 +100,7 @@ class PreviewItem(TypedDict):
     line: NotRequired[int]
     prompt: NotRequired[str]
     target: NotRequired[str]
+    target_indices: NotRequired[list[int]]
     images: NotRequired[list[str]]
     tokens: NotRequired[int]
     target_tokens: NotRequired[int]

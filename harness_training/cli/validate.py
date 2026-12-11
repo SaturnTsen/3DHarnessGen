@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from harness_training.data.contract import validate_record
+from harness_training.data.contract import TrainingSegment, validate_record
 
 
 def main() -> None:
@@ -18,7 +18,8 @@ def main() -> None:
         for line, raw in enumerate(records, 1):
             try:
                 row = validate_record(raw)
-                identity = (row.metadata.scene, row.metadata.instance, row.metadata.session_id)
+                identity = ((str(path.resolve()), "segment", str(line)) if isinstance(row, TrainingSegment)
+                            else (row.metadata.scene, row.metadata.instance, row.metadata.session_id))
                 if identity in sessions:
                     raise ValueError("重复的 session_id")
                 sessions.add(identity)

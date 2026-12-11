@@ -47,7 +47,7 @@ class BaseTemplate(ABC):
 
     @abstractmethod
     def encode(self, example: TrainingExample) -> TensorInputs:
-        """Create model inputs and labels for the selected reply only."""
+        """Create model inputs and labels for all selected replies."""
 
     @abstractmethod
     def encode_prompt(self, example: TrainingExample) -> TensorInputs:

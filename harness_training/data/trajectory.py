@@ -7,9 +7,9 @@ from random import Random
 from typing import Literal
 
 from harness_training.config import DataConfig, Scene
-from .contract import ImageBlock, Message, Trajectory, validate_record
+from .contract import ImageBlock, Message, Trajectory, TrainingSegment, validate_record
 from harness_training.types import Rejection
-from .base import BaseDataset, DatasetBundle, PreparationWorkers, SerialPreparationWorkers, TrainingExample, TrajectoryRecord
+from .base import BaseDataset, DatasetBundle, PreparationWorkers, SerialPreparationWorkers, TrainingExample, TrajectoryRecord, directory_identity
 
 
 class DataError(ValueError):
@@ -66,8 +66,8 @@ class TrajectoryDataset(BaseDataset):
             bundle.source_hashes[str(file.path)] = file.sha256
             for entry in file.entries:
                 if isinstance(entry, TrajectoryRecord):
-                    key = ((entry.row.metadata.scene, entry.instance, entry.row.metadata.session_id)
-                           if self.config.files is not None else (file.index, entry.row.metadata.session_id))
+                    key = ((entry.scene, entry.instance, entry.session_id)
+                           if self.config.files is not None else (file.index, entry.session_id))
                     if key in sessions:
                         entries.append({"path": str(entry.path), "line": entry.line,
                                         "reason": "Duplicate session_id within object"})
@@ -113,10 +113,13 @@ class TrajectoryDataset(BaseDataset):
         paths: list[Path] = []
         for scene in self.scenes:
             root = self.config.runs_root / scene / self.config.source_model
-            selected = sorted(root.glob("*/post_train_trajectory/trajectory.jsonl"))
+            selected = list(root.glob("*/post_train_trajectory/trajectory.jsonl"))
+            if scene in {"Single-view", "Multi-view"}:
+                selected.extend(root.parent.glob("*/trajectory.jsonl"))
+            selected.sort()
             if self.config.instances is not None:
-                selected = [p for p in selected if p.parent.parent.name in self.config.instances]
-                missing = set(self.config.instances) - {p.parent.parent.name for p in selected}
+                selected = [p for p in selected if directory_identity(p)[1] in self.config.instances]
+                missing = set(self.config.instances) - {directory_identity(p)[1] for p in selected}
                 if missing:
                     raise DataError(f"Instances not found under {root}: {sorted(missing)}")
             if not selected:
@@ -140,16 +143,24 @@ class TrajectoryDataset(BaseDataset):
 
     def read_record(self, path: Path, line: int, raw: str) -> TrajectoryRecord:
         row = validate_record(raw, explicit_image_root=self.config.files is not None and self.config.image_root is not None)
-        if self.config.files is None and row.metadata.scene != path.parents[3].name:
-            raise DataError("Scene metadata does not match input path")
-        instance = row.metadata.instance if self.config.files is not None else path.parent.parent.name
+        if isinstance(row, TrainingSegment):
+            scene, instance = directory_identity(path)
+            if scene not in self.scenes:
+                raise DataError("Scene directory does not match selected scenes")
+            return self._read_record(path, line, instance, row)
+        if self.config.files is None:
+            scene, instance = directory_identity(path)
+            if row.metadata.scene != scene:
+                raise DataError("Scene metadata does not match input path")
+        else:
+            instance = row.metadata.instance
         return self._read_record(path, line, instance, row)
 
     def _check_image(self, path: Path) -> str | None:
         return validate_image(path, self.config.verify_images)
 
     def _split_objects(self, paths: list[Path]) -> dict[str, Literal["train", "validation", "test"]]:
-        return self._split_instances(sorted({path.parent.parent.name for path in paths}))
+        return self._split_instances(sorted({directory_identity(path)[1] for path in paths}))
 
     def _split_instances(self, instances: list[str]) -> dict[str, Literal["train", "validation", "test"]]:
         shuffled = instances.copy()
@@ -164,8 +175,8 @@ class TrajectoryDataset(BaseDataset):
         assignments.update({instance: "test" for instance in shuffled[:test_end]})
         return assignments
 
-    def _read_record(self, path: Path, line: int, instance: str, row: Trajectory) -> TrajectoryRecord:
-        if row.metadata.scene not in self.scenes or row.metadata.instance != instance:
+    def _read_record(self, path: Path, line: int, instance: str, row: Trajectory | TrainingSegment) -> TrajectoryRecord:
+        if isinstance(row, Trajectory) and (row.metadata.scene not in self.scenes or row.metadata.instance != instance):
             raise DataError("Scene or instance metadata does not match input path")
         bindings = tuple(
             tuple(((self.config.image_root or path.parent) / block.image_url.url).resolve()
@@ -176,8 +187,11 @@ class TrajectoryDataset(BaseDataset):
         return TrajectoryRecord(path, line, instance, row, bindings)
 
     def select(self, record: TrajectoryRecord) -> list[TrainingExample]:
+        if isinstance(record.row, TrainingSegment):
+            return [TrainingExample(record, tuple(range(len(record.row.messages))),
+                                    tuple(record.row.target_indices), "segment")]
         return [TrainingExample(record, tuple(step.context_indices) + (step.target_index,),
-                                step.target_index, step.id)
+                                (step.target_index,), step.id)
                 for step in record.row.metadata.steps
                 if step.status in self.config.accepted_statuses
                 and (step.target_kind != "final_reply" or self.config.include_final_reply)]

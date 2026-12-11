@@ -3,11 +3,20 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol
 from harness_training.types import DataReport, Rejection
-from .contract import Trajectory
+from .contract import Trajectory, TrainingSegment
+
+
+def directory_identity(path: Path) -> tuple[str, str]:
+    """Read scene/object identity from the two supported trajectory layouts."""
+    if path.parent.name == "post_train_trajectory":
+        return path.parents[3].name, path.parent.parent.name
+    if path.parent.parent.name in {"Single-view", "Multi-view"}:
+        return path.parent.parent.name, path.parent.name
+    raise ValueError("Expected scene/model/instance/post_train_trajectory or Single-view|Multi-view/instance layout")
 
 
 @dataclass
@@ -15,8 +24,16 @@ class TrajectoryRecord:
     path: Path
     line: int
     instance: str
-    row: Trajectory
+    row: Trajectory | TrainingSegment
     images_by_message: tuple[tuple[Path, ...], ...]
+
+    @property
+    def scene(self) -> str:
+        return directory_identity(self.path)[0] if isinstance(self.row, TrainingSegment) else self.row.metadata.scene
+
+    @property
+    def session_id(self) -> str:
+        return f"line:{self.line}" if isinstance(self.row, TrainingSegment) else self.row.metadata.session_id
 
 
 @dataclass(frozen=True)
@@ -25,13 +42,21 @@ class TrainingExample:
 
     record: TrajectoryRecord
     indices: tuple[int, ...]
-    target_index: int
+    target_indices: tuple[int, ...]
     step_id: str
 
     @property
+    def target_index(self) -> int:
+        """The last target, used for generation preview and inference."""
+        return self.target_indices[-1]
+
+    def for_target(self, target: int) -> TrainingExample:
+        """The causal prefix ending at one of this sample's selected replies."""
+        return replace(self, indices=tuple(i for i in self.indices if i <= target), target_indices=(target,))
+
+    @property
     def id(self) -> str:
-        metadata = self.record.row.metadata
-        return f"{metadata.scene}:{self.record.instance}:{metadata.session_id}:{self.step_id}"
+        return f"{self.record.scene}:{self.record.instance}:{self.record.session_id}:{self.step_id}"
 
 
 @dataclass
@@ -42,6 +67,7 @@ class DatasetBundle:
     assignments: dict[str, str] = field(default_factory=dict[str, str])
     rejected: list[Rejection] = field(default_factory=list[Rejection])
     source_hashes: dict[str, str] = field(default_factory=dict[str, str])
+    target_counts: dict[str, int] = field(default_factory=dict[str, int])
 
     def examples(self, split: Literal["train", "validation", "test"]) -> list[TrainingExample]:
         match split:

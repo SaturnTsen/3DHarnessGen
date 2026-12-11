@@ -36,7 +36,7 @@
 
 4. 训练器会检查验证设置。如果配置启用了验证，但准备后的验证集为空，训练器会在加载模型权重前报错。训练器随后调用 `build_arguments()`，把项目中的训练配置转换成 TRL 使用的 `SFTConfig`。TRL 是提供训练器实现的第三方库，项目通过这个库执行监督微调。参数转换函数会检查项目提供的字段是否覆盖当前版本 `SFTConfig` 的全部构造字段，避免遗漏参数后使用后端默认值。
 
-5. 主进程会把本次运行标记为尚未完成，训练器随后进入 `tracking_session()`。如果配置启用了 W&B，追踪模块会创建实验记录，或者在自动续训时继续使用已有记录的身份。训练器会加载模型，并构造本次运行使用的训练后端。这里的训练后端是实际执行训练计算的对象，当前由项目的 `DataLoaderSFTTrainer` 或 `LongContextSFTTrainer` 承担。`SFTTrainer` 会把这个对象保存在自己的 `backend` 属性中。
+5. 主进程会把本次运行标记为尚未完成，训练器随后进入 `tracking_session()`。如果配置启用了 W&B，追踪模块会创建实验记录，或者在自动续训时继续使用已有记录的身份。训练器会加载模型，并构造本次运行使用的训练后端。单卡、DDP 和 FSDP 使用 `DataLoaderSFTTrainer` 或 `LongContextSFTTrainer`；`distributed.strategy: model_parallel` 使用 `ParallelSFTTrainer`，共同完成 TP/CP 前向、监督 token 归一化、梯度通信和检查点恢复。具体命令与限制见 [上下文并行训练](context-parallel-training.md)。`SFTTrainer` 会把后端保存在自己的 `backend` 属性中。
 
 6. 训练器会调用 `backend.train()`。如果本次运行需要恢复，训练器会把选中的 checkpoint 路径传给 `resume_from_checkpoint` 参数，由训练后端恢复权重、优化器、调度器和训练进度。如果本次运行是新训练，项目会按照 `model.init_from` 的设置决定初始权重，并创建新的训练状态。训练后端负责执行前向计算、反向传播和参数更新，并按照配置在训练过程中进行验证和保存 checkpoint。如果 `method.backend.do_eval` 为真，项目还会在训练结束后调用后端的验证方法。
 

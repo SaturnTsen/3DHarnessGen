@@ -32,6 +32,7 @@ def test_native_chunked_loss_preserves_multimodal_lora_gradients(config, tiny_qw
                 args=SFTTrainer(config).build_arguments(
                     config.experiment.output_dir / loss_type),
                 data=data, template=template, pad_token_id=model.processor.tokenizer.pad_token_id,
+                autocast_adapter_dtype=config.model.adapter.autocast_adapter_dtype,
                 **config.method.trainer.model_dump(),
             )
             inputs = next(iter(backend.get_train_dataloader()))

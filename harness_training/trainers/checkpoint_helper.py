@@ -30,6 +30,14 @@ def write_metadata(path: Path, metadata: StrictConfig) -> None:
 
 
 def checkpoint_complete(path: Path, metadata: CheckpointMetadata, config: TrainingConfig) -> bool:
+    parallel = config.method.backend.parallelism_config
+    if parallel is not None:
+        world = parallel.dp_replicate_size * parallel.dp_shard_size * parallel.tp_size * parallel.cp_size
+        required = ['trainer_state.json', 'scheduler.pt', 'parallel_progress.json',
+                    'adapter_config.json', 'adapter_model.safetensors',
+                    *(f'optimizer_rank_{rank}.pt' for rank in range(world)),
+                    *(f'rng_state_{rank}.pth' for rank in range(world))]
+        return all((path / name).is_file() for name in required)
     model_files = (
         "adapter_model.safetensors", "adapter_model.bin", "model.safetensors",
         "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json",

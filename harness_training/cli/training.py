@@ -51,6 +51,7 @@ def main() -> None:
         case "train":
             result = trainer.run()
         case "check-runtime":
+            trainer.validate_parallel_runtime()
             trainer.model.validate_runtime()
             result = {"runtime_check": "passed", "weights_loaded": False}
         case _:

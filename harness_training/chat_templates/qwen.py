@@ -117,26 +117,38 @@ class QwenTemplate(BaseTemplate):
 
         rendered = self.render(example)
         full = self._process(rendered.text, rendered.images)
-        parts = rendered.prompt.split(self.processor.image_token)
-        if len(parts) - 1 != len(rendered.images):
-            raise TemplateError("Prompt image placeholders do not match images")
-        prompt_text = parts[0] + "".join(
-            self.processor.replace_image_token(full, image_idx=index) + suffix
-            for index, suffix in enumerate(parts[1:]))
-        # Reuse the full input's image grids; tokenize the prompt without
-        # decoding and preprocessing all images a second time.
-        prompt = self.processor.tokenizer(
-            [prompt_text], return_tensors=self.config.return_tensors,
-            add_special_tokens=self.config.add_special_tokens, padding=self.config.padding,
-            truncation=self.config.truncation)
-        ids, prompt_ids = full["input_ids"], prompt["input_ids"]
+        ids = full["input_ids"]
         if ids.shape[1] > self.config.max_length:
             raise SampleTooLong(f"{example.id}: {ids.shape[1]} tokens exceeds {self.config.max_length}")
-        boundary = prompt_ids.shape[1]
-        if boundary >= ids.shape[1] or not torch.equal(ids[:, :boundary], prompt_ids):
-            raise TemplateError("Prompt token IDs are not an exact prefix; cannot safely assign training labels")
-        labels = ids.clone()
-        labels[:, :boundary] = self.config.label_ignore_index
+        labels = torch.full_like(ids, self.config.label_ignore_index)
+        for target in example.target_indices:
+            view = example.for_target(target)
+            reply = rendered if target == example.target_index else self.render(view)
+            start = self._prefix_length(reply.prompt, rendered.text, full, len(rendered.images))
+            end = self._prefix_length(reply.text, rendered.text, full, len(rendered.images))
+            if start >= end:
+                raise TemplateError("The selected assistant reply has no target tokens")
+            labels[:, start:end] = ids[:, start:end]
         labels[full["attention_mask"] == self.config.attention_padding_value] = self.config.label_ignore_index
         full["labels"] = labels
         return full
+
+    def _prefix_length(self, text: str, complete_text: str, full: TensorInputs, image_count: int) -> int:
+        import torch
+
+        if not complete_text.startswith(text):
+            raise TemplateError("Chat template changes earlier messages when later replies are appended")
+        parts = text.split(self.processor.image_token)
+        if len(parts) - 1 > image_count:
+            raise TemplateError("Prefix image placeholders do not match images")
+        expanded = parts[0] + "".join(
+            self.processor.replace_image_token(full, image_idx=index) + suffix
+            for index, suffix in enumerate(parts[1:]))
+        prefix = self.processor.tokenizer(
+            [expanded], return_tensors=self.config.return_tensors,
+            add_special_tokens=self.config.add_special_tokens, padding=self.config.padding,
+            truncation=self.config.truncation)["input_ids"]
+        length = prefix.shape[1]
+        if not torch.equal(full["input_ids"][:, :length], prefix):
+            raise TemplateError("Prompt token IDs are not an exact prefix; cannot safely assign training labels")
+        return length

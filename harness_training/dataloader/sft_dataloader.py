@@ -52,7 +52,7 @@ class SFTDataLoader(DataLoader):
         )
 
     @staticmethod
-    def index_dataset(indices: range) -> Dataset:
+    def index_dataset(indices: range | list[int]) -> Dataset:
         return Dataset.from_dict({"example_index": list(indices)})
 
     @staticmethod

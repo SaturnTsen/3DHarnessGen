@@ -242,7 +242,14 @@ class QuantizationConfig(StrictConfig):
 
 
 class DistributedConfig(StrictConfig):
-    strategy: Literal["single", "ddp", "fsdp"]
+    strategy: Literal["single", "ddp", "fsdp", "model_parallel"]
+
+
+class BackendParallelismConfig(StrictConfig):
+    dp_replicate_size: int = Field(gt=0)
+    dp_shard_size: int = Field(gt=0)
+    tp_size: int = Field(gt=0)
+    cp_size: int = Field(gt=0)
 
 
 class FSDPConfig(StrictConfig):
@@ -336,7 +343,7 @@ class SFTBackendConfig(StrictConfig):
     full_determinism: bool
     data_seed: int
     accelerator_config: JsonObject | str | None
-    parallelism_config: Literal[None]
+    parallelism_config: BackendParallelismConfig | None
     dataloader_drop_last: bool
     dataloader_pin_memory: bool
     dataloader_persistent_workers: bool
@@ -579,6 +586,47 @@ class SFTMethodConfig(MethodConfig):
             raise ValueError("distributed.strategy and backend.fsdp/fsdp_config must agree")
         if distributed.strategy != "single" and model.device_map is not None:
             raise ValueError("DDP/FSDP require model.device_map: null")
+        parallel = backend.parallelism_config
+        if (distributed.strategy == "model_parallel") != (parallel is not None):
+            raise ValueError("parallelism_config requires distributed.strategy: model_parallel")
+        if parallel is not None:
+            if parallel.dp_replicate_size != 1 or parallel.dp_shard_size != 1:
+                raise ValueError("Model-parallel SFT currently requires DP1")
+            if parallel.tp_size * parallel.cp_size <= 1:
+                raise ValueError("model_parallel requires TP or CP greater than one")
+            if long_context is None or long_context.checkpoint_group_size is None or self.batch_size != 1:
+                raise ValueError("Model-parallel SFT requires grouped long_context and batch_size: 1")
+            if backend.per_device_eval_batch_size != 1 or model.dtype not in {"bfloat16", "float32"}:
+                raise ValueError("Model-parallel SFT requires eval batch size one and BF16/FP32")
+            if (model.dtype == 'bfloat16') != backend.bf16 or backend.fp16_full_eval:
+                raise ValueError("Model-parallel BF16 precision flags must match model.dtype")
+            if not self.use_cpu and model.dtype != 'bfloat16':
+                raise ValueError("CUDA model-parallel attention requires BF16 activations")
+            if model.quantization is not None and (
+                model.quantization.bnb_4bit_quant_type != 'nf4'
+                or model.quantization.bnb_4bit_compute_dtype != model.dtype
+            ):
+                raise ValueError("Model-parallel QLoRA requires NF4 and compute dtype matching model.dtype")
+            if not model.adapter.autocast_adapter_dtype:
+                raise ValueError("Model-parallel SFT requires FP32 LoRA parameters and optimizer states")
+            if backend.fp16 or backend.deepspeed is not None or backend.torch_compile or backend.enable_jit_checkpoint:
+                raise ValueError("Model-parallel SFT does not use FP16, DeepSpeed, torch.compile or JIT checkpoints")
+            if self.executability is not None or self.save_best_limit is not None or backend.load_best_model_at_end:
+                raise ValueError("Model-parallel SFT supports loss evaluation and latest checkpoints only")
+            if backend.train_sampling_strategy not in {"random", "sequential"}:
+                raise ValueError("Model-parallel SFT supports random or sequential sampling")
+            if backend.optim not in {"adamw_torch", "adamw_torch_fused"} or backend.optim_args is not None:
+                raise ValueError("Model-parallel SFT requires torch AdamW without optim_args")
+            if backend.save_strategy not in {"steps", "epoch"} or backend.logging_strategy not in {"steps", "epoch", "no"}:
+                raise ValueError("Model-parallel SFT supports steps/epoch saving and steps/epoch/no logging")
+            if backend.push_to_hub or backend.neftune_noise_alpha is not None:
+                raise ValueError("Model-parallel SFT does not support Hub publishing or NEFTune")
+            if not backend.dataloader_in_order or backend.dataloader_drop_last:
+                raise ValueError("Model-parallel SFT requires ordered loading without dropping rows")
+            if isinstance(backend.lr_scheduler_kwargs, str) or backend.full_determinism:
+                raise ValueError("Model-parallel SFT requires scheduler kwargs as a mapping and full_determinism: false")
+            if backend.accelerator_config is not None or backend.optim_target_modules is not None:
+                raise ValueError("Model-parallel SFT owns its process groups and optimizer parameters")
         quantization = model.quantization
         if quantization is not None:
             if model.tuning != "lora" or self.use_cpu:

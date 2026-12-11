@@ -1,18 +1,24 @@
 # @package _global_
 # Standalone configuration: all project and backend parameters are explicit.
-# v3 currently contains ActiveVisual and Full3DInteraction only.
+# This experiment mixes Single-view, Multi-view, ActiveVisual and Full3DInteraction from v3.
 # Keep original JSONL files unchanged; split by object before random sampling.
-# Each metadata.steps target remains one sample with the existing data reader.
+# Each JSONL row is one training sample; selected replies share the loss.
 # 147456-token budget; no packing or truncation. Start from the base model.
+# Requested topology: TP2 x CP2, DP1, four GPUs, effective batch size 32.
+# TP/CP ranks share samples; CP gradients are summed after global token normalization.
 schema_version: 1
 experiment:
-  name: sft_view_interaction_mix_qwen38_27b_qlora_fsdp_v3
-  output_dir: ../outputs/post_training/View-interaction-mix/qwen38_27b_qlora_fsdp_v3_epoch1_v1
+  name: sft_view_interaction_mix_qwen38_27b_qlora_parallel_v3_tp2_cp2
+  output_dir: ../outputs/post_training/View-interaction-mix/qwen38_27b_qlora_parallel_v3_tp2_cp2_epoch1_v1
   scene:
+    - Single-view
+    - Multi-view
     - ActiveVisual
     - Full3DInteraction
   seed: 42
 data:
+  # Compact rows use target_indices directly; the following legacy filters
+  # accepted_statuses and include_final_reply apply only to source trajectories.
   accepted_statuses:
     - OK
     - UNKNOWN
@@ -24,8 +30,9 @@ data:
   runs_root: ../data/trajectory_cleaned_v3
   schema_version: 3
   source_model: gpt-6-astra
-  test_fraction: 0.1
-  validation_fraction: 0.005
+  test_fraction: 0
+  # 100 shared objects: reserve one object (ten rows across all four scenes).
+  validation_fraction: 0.01
   verify_images: true
 template:
   add_special_tokens: false
@@ -183,18 +190,8 @@ method:
     eval_use_gather_object: false
     fp16: false
     fp16_full_eval: false
-    fsdp: true
-    fsdp_config:
-      activation_checkpointing: false
-      auto_wrap_policy: TRANSFORMER_BASED_WRAP
-      cpu_offload: false
-      cpu_ram_efficient_loading: false
-      min_num_params: 0
-      reshard_after_forward: true
-      state_dict_type: SHARDED_STATE_DICT
-      transformer_layer_cls_to_wrap:
-        - LongContextQwenDecoderLayer
-      version: 2
+    fsdp: null
+    fsdp_config: null
     full_determinism: false
     gradient_checkpointing_kwargs:
       use_reentrant: false
@@ -237,7 +234,11 @@ method:
     pad_to_multiple_of: null
     pad_token: null
     padding_free: false
-    parallelism_config: null
+    parallelism_config:
+      dp_replicate_size: 1
+      dp_shard_size: 1
+      tp_size: 2
+      cp_size: 2
     per_device_eval_batch_size: 1
     prediction_loss_only: true
     project: huggingface
@@ -247,7 +248,7 @@ method:
       - wandb
     restore_callback_states_from_checkpoint: false
     router_aux_loss_coef: 0.001
-    run_name: sft_view_interaction_mix_qwen38_27b_qlora_fsdp_v3
+    run_name: sft_view_interaction_mix_qwen38_27b_qlora_parallel_v3_tp2_cp2
     save_on_each_node: false
     save_only_model: false
     save_strategy: steps
@@ -272,9 +273,9 @@ method:
   dataloader_workers: 0
   epochs: 1.0
   eval_steps: 10
-  gradient_accumulation_steps: 8
+  gradient_accumulation_steps: 32
   gradient_checkpointing: true
-  learning_rate: 2.0e-05
+  learning_rate: 1.0e-05
   logging_steps: 1
   max_steps: -1
   name: sft
@@ -295,22 +296,26 @@ method:
     quantization_config: null
   use_cpu: false
   warmup_ratio: 0.03
-  weight_decay: 0.01
+  weight_decay: 1e-6
 distributed:
-  strategy: fsdp
+  strategy: model_parallel
 tracking:
   mode: online
   project: 3DHarnessGen
   entity: null
-  name: sft_view_interaction_mix_qwen38_27b_qlora_fsdp_v3
+  name: sft_view_interaction_mix_qwen38_27b_qlora_parallel_v3_tp2_cp2
   group: View-interaction-mix-v3
   tags:
+    - Single-view
+    - Multi-view
     - ActiveVisual
     - Full3DInteraction
     - trajectory_cleaned_v3
     - mix
     - qlora
-    - fsdp
+    - model_parallel
+    - tp2
+    - cp2
   job_type: sft
   run_id: null
   log_model: "false"

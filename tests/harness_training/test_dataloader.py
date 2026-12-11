@@ -67,6 +67,7 @@ def test_backend_uses_loader_for_training_and_validation(config, tiny_qwen_path)
         model=model.load(), args=SFTTrainer(config).build_arguments(
             config.experiment.output_dir),
         processing_class=model.processor, data=data, template=template,
+        autocast_adapter_dtype=config.model.adapter.autocast_adapter_dtype,
         pad_token_id=cast(int, model.processor.tokenizer.pad_token_id), **config.method.trainer.model_dump(),
     )
     assert isinstance(backend._get_train_sampler(), SequentialSampler)

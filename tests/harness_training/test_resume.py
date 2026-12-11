@@ -9,7 +9,7 @@ import torch
 from transformers import TrainerCallback, set_seed
 
 from conftest import write_trajectory
-from harness_training.trainers.checkpoint import TrainingRun
+from harness_training.trainers.checkpoint_helper import TrainingRun
 from harness_training.trainers.sft_trainer import DataLoaderSFTTrainer, SFTTrainer
 
 
@@ -90,6 +90,7 @@ def interrupt_training(config):
     backend = DataLoaderSFTTrainer(
         model=trainer.model.load(), args=trainer.build_arguments(config.experiment.output_dir),
         processing_class=trainer.model.processor, data=data, template=trainer.template,
+        autocast_adapter_dtype=config.model.adapter.autocast_adapter_dtype,
         pad_token_id=cast(int, trainer.model.processor.tokenizer.pad_token_id),
         config_hashes=run.config_hashes, **options,
     )

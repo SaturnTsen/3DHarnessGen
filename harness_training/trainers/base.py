@@ -47,12 +47,13 @@ class BaseTrainer(ABC):
                 accepted = []
                 for example in data.examples(split):
                     try:
-                        self.template.encode(example)
+                        encoded = self.template.encode(example)
                     except (TemplateError, OSError, ValueError) as exc:
                         data.rejected.append({"id": example.id, "path": str(example.record.path),
                                               "reason": str(exc), "stage": "encoding",
                                               "too_long": isinstance(exc, SampleTooLong)})
                     else:
+                        data.target_counts[example.id] = int((encoded["labels"][..., 1:] != -100).sum())
                         accepted.append(example)
                 setattr(data, split, accepted)
         return data
@@ -69,6 +70,7 @@ class BaseTrainer(ABC):
                 rendered = self.template.render(example)
                 item: PreviewItem = {"id": example.id, "source": str(example.record.path), "line": example.record.line,
                         "prompt": rendered.prompt, "target": rendered.text[len(rendered.prompt):],
+                        "target_indices": list(example.target_indices),
                         "images": [str(p) for p in rendered.images]}
                 if encode:
                     encoded = self.template.encode(example)

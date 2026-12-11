@@ -8,6 +8,8 @@ from harness_training.types import Processor
 if TYPE_CHECKING:
     from peft import PeftModel
     from transformers import PreTrainedModel
+    from harness_training.distributed.topology import ParallelTopology
+    from .qwen_parallel import ParallelQwenModel
 
 from harness_training.config import LongContextConfig, ModelConfig, TemplateConfig, read_yaml
 from ..base import BaseModel
@@ -20,6 +22,15 @@ class QwenModel(BaseModel):
         self.long_context = long_context
         self._processor: Processor | None = None
         self.model: PreTrainedModel | PeftModel | None = None
+        self.parallel_model: ParallelQwenModel | None = None
+
+    def load_parallel(self, topology: ParallelTopology, *, initialize: bool) -> ParallelQwenModel:
+        from .qwen_parallel import ParallelQwenModel
+
+        self.parallel_model = ParallelQwenModel(
+            self.load(initialize=initialize), topology, self.long_context,
+            self.config.quantization, self.config.adapter.adapter_name, self.config.path)
+        return self.parallel_model
 
     def validate_runtime(self, *, initialize: bool = True) -> None:
         if initialize:

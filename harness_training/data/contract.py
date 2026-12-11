@@ -1,4 +1,4 @@
-"""Validate the project's v3 post_train_trajectory JSON/JSONL contract.
+"""Validate source trajectories and two-field training segments.
 
 Messages use role/content, assistant tool_calls and tool tool_call_id.
 Additional tool definitions are checked against each step's tool context.
@@ -410,5 +410,29 @@ class Trajectory(BaseModelStrict):
 
 
 
-def validate_record(raw: str, *, explicit_image_root: bool = False) -> Trajectory:
-    return Trajectory.model_validate(load_json(raw), context={"explicit_image_root": explicit_image_root})
+class TrainingSegment(BaseModelStrict):
+    """One compact training row; indices refer to positions in messages."""
+
+    messages: Annotated[list[TrajectoryItem], Field(min_length=1)]
+    target_indices: Annotated[list[Index], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def relationships(self) -> Self:
+        targets = self.target_indices
+        if targets != sorted(set(targets)):
+            raise ValueError("target_indices must be strictly increasing")
+        if targets[-1] != len(self.messages) - 1:
+            raise ValueError("messages must end at the last target")
+        for index, message in enumerate(self.messages):
+            if message.index != index:
+                raise ValueError("message index must equal its array position")
+        if any(not isinstance(self.messages[index], Message) or self.messages[index].role != "assistant"
+               for index in targets):
+            raise ValueError("target_indices must select assistant messages")
+        return self
+
+
+def validate_record(raw: str, *, explicit_image_root: bool = False) -> Trajectory | TrainingSegment:
+    value = load_json(raw)
+    contract = TrainingSegment if isinstance(value, dict) and "target_indices" in value else Trajectory
+    return contract.model_validate(value, context={"explicit_image_root": explicit_image_root})
